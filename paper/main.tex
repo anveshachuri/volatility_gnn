@@ -1,0 +1,1250 @@
+\documentclass[pdflatex,sn-mathphys-num]{sn-jnl}
+
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{amsthm}
+\usepackage{mathrsfs}
+\usepackage[title]{appendix}
+\usepackage{xcolor}
+\usepackage{textcomp}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algorithmicx}
+\usepackage{algpseudocode}
+\usepackage{listings}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\theoremstyle{thmstyleone}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}[theorem]{Proposition}
+\theoremstyle{thmstyletwo}
+\newtheorem{example}{Example}
+\newtheorem{remark}{Remark}
+\theoremstyle{thmstylethree}
+\newtheorem{definition}{Definition}
+
+\raggedbottom
+
+
+\begin{document}
+
+\title[Graph-Based Relational Learning for Implied Volatility Surfaces]{Graph-Based Relational Learning for Reducing Arbitrage Violations in Implied Volatility Surfaces}
+
+\author*[1]{\fnm{Anvesha Sachin} \sur{Churi}}\email{anvesha.churi01@gmail.com}
+
+\author[1]{\fnm{Annapurna} \sur{J}}\email{annapurna.j@vit.ac.in}
+
+\affil*[1]{\orgdiv{School of Computer Science and Engineering}, \orgname{Vellore Institute of Technology}, \orgaddress{\city{Vellore}, \state{Tamil Nadu}, \postcode{632014}, \country{India}}}
+
+%%============================================================%%
+%% ABSTRACT
+%%============================================================%%
+
+\abstract{Implied volatility surfaces (IVS) sit at the centre of quantitative finance, summarising the market's risk expectations across every strike and maturity on a given underlying. For a surface to be usable it has to be free of calendar-spread and butterfly-spread arbitrage, yet the classical parametric models, among them the Stochastic Volatility Inspired (SVI) and Stochastic Alpha Beta Rho (SABR) models, calibrate each maturity slice on its own and routinely throw up arbitrage violations that then have to be repaired after the fact at considerable cost. The core contribution of this work is to
+reformulate IVS construction as a graph-learning problem in which the graph topology is derived
+directly from no-arbitrage theory: each daily option chain becomes a graph whose nodes are
+individual contracts and whose directed edges encode the maturity-ordering (calendar) and
+smile-proximity (moneyness) relationships that govern arbitrage. A Graph Attention Network v2
+(GATv2) architecture, VolatilityGNN, is trained with a composite arbitrage-regularised
+objective that jointly penalises calendar violations, butterfly violations, surface roughness,
+and deviation from market-observed implied volatilities, reducing reliance on post-calibration constraint repair. The artificial intelligence contribution is a constraint-aware graph learning scheme whose topology, penalty space, and one architectural constraint are all derived from domain theory rather than tuned; the engineering application is the repair of arbitrage violations in implied volatility surfaces consumed by derivative pricing and risk systems. On a cleaned dataset of Apple Inc.\ (AAPL) call options (1,150,199 contracts across 1,823
+trading days, 2016--2023), the static model attains a mean absolute error of $0.0275 \pm 0.0166$
+in implied volatility on the 2022--2023 test set, reducing calendar violations by 22.8\% versus
+SVI and 33.7\% versus SABR, and butterfly violations by 62.5\% versus raw market data. We validate cross-asset generalisation on SPY, an exchange-traded fund tracking the S\&P~500 index, where the network attains the lowest test mean absolute error ($0.0167$) and fewer calendar and butterfly violations than SVI.
+A spatio-temporal extension (TemporalVolGNN) with node-level Gated Recurrent Units forecasts the
+next-day surface from only the current day's graph state, recording 24.27 calendar violations
+per day, below recalibrated SVI (60.53) and SABR (70.66) on the strictly harder day-ahead task.
+A structurally constrained variant (ArbConstrainedAttnGNN), which imposes a lower bound on forward calendar-edge attention, further reduces day-ahead calendar violations to 16.41 (a 72.9\% reduction versus recalibrated SVI), indicating that constraining attention structurally enforces the property more effectively than the soft penalty alone, though not to zero violations. A single forward pass is roughly two to three orders of magnitude faster than per-slice SVI calibration (8.3\,ms versus 6143.5\,ms per test day, measured on pre-built graphs and excluding both graph construction and the inference-time projection). We report two static-task limitations: the trained network produces more calendar violations than the raw market quotes (its calendar reductions are relative to the parametric baselines, and its largest calendar gains appear on the day-ahead task), and SVI's parametric smoothness yields fewer butterfly violations than the soft-penalty network; we do not claim a formal no-arbitrage guarantee.}
+
+\keywords{Implied volatility surface, Graph neural network, Arbitrage-free modelling, GATv2, Spatio-temporal learning, Options pricing, No-arbitrage constraints}
+
+\maketitle
+
+%%============================================================%%
+%% SECTION 1: INTRODUCTION
+%%============================================================%%
+
+\section{Introduction}\label{sec:intro}
+
+\subsection{Significance and Applications of Implied Volatility Surfaces}
+
+Few objects in quantitative finance are leaned on as heavily as the implied volatility surface (IVS). It is built by inverting the Black--Scholes pricing formula \cite{black1973pricing} at every listed strike $K$ and maturity $T$ on a given underlying, which turns a grid of separate option quotes into one two-dimensional surface over log-moneyness $\kappa = \ln(K/S)$ and time to maturity $T$, capturing how the market is pricing forward-looking risk. A trading desk reaches for it constantly: to price exotic and structured products, to set delta and vega hedges, to feed Value-at-Risk and stress-scenario engines, and to watch for shifts between volatility regimes \cite{cont2002dynamics}.
+
+Building a dependable surface out of raw quotes is harder than it looks. A liquid large-cap name such as Apple (AAPL) can carry several thousand listed contracts on a single day, spread over ten to seventeen expiry dates, and market-makers have to price all of them under heavy time pressure, so the raw quotes routinely disagree with one another. Two no-arbitrage conditions have to hold for the surface to make economic sense. The first, \textit{calendar-spread consistency}, asks that the total variance $w(\kappa,T) = \sigma(\kappa,T)^{2} \cdot T$ never fall as $T$ increases at a fixed $\kappa$. The second, \textit{butterfly-spread consistency}, asks that $\partial^{2}w/\partial\kappa^{2} \geq 0$ at fixed $T$; this is precisely what stops the risk-neutral density implied by the Breeden--Litzenberger formula \cite{breeden1978prices} from turning negative. Break either one and a riskless arbitrage opens up.
+
+Both conditions carry a clear economic meaning. Breeden and Litzenberger \cite{breeden1978prices} established that differentiating the call price twice in the strike returns the risk-neutral density of the underlying at expiry, $q(K,T) \propto \partial^2 C/\partial K^2$. A butterfly violation is then nothing more than a patch of the surface where that density goes negative, an outcome the market is in effect assigning negative probability to, and a butterfly spread placed on that patch locks in a profit for no upfront cost. Written in total variance, the requirement becomes one of convexity, a non-negative second difference in log-moneyness, which is exactly what our butterfly term penalises. The calendar leg, the requirement that total variance be monotone in maturity at a fixed log-moneyness, was made precise by Gatheral and Jacquier \cite{gatheral2014arbitrage}; their SSVI parameterisation builds it in through a monotone $\theta(T)$, and that is the reason we keep SSVI on hand as a calendar-arbitrage-free reference. Fengler \cite{fengler2009arbitrage} arrived at the same guarantees from the non-parametric direction, fitting smoothing splines under monotonicity and convexity constraints; one reading of the present work is that it trades that slice-by-slice constrained smoothing for a single relational model which imposes both conditions together over the entire surface and lets neighbouring maturities exchange information. We deliberately give the butterfly penalty the larger weight ($\lambda_b = 5.0$) because a negative-density region is the more serious failure: a calendar inversion usually costs only a bounded mispricing on one calendar spread.
+
+The scale of the problem is easy to underestimate. Over the 1,823 trading days in our dataset, the raw quotes carry on average about 28 calendar and 208 butterfly violations a day, and the count climbs past 171 calendar and 600 butterfly violations during the COVID-19 shock of March 2020 and the Federal Reserve hiking cycle of 2022 (Figure~\ref{fig:arb_raw}). Whatever pricing system consumes such a surface inherits those errors directly, passing them into hedge ratios, Value-at-Risk numbers, and generated scenarios, which is what makes arbitrage-free construction a production-grade requirement rather than a nicety.
+
+\subsection{Classical Approaches: SVI and SABR}
+
+The established classical methods share a single habit: they fit the smile one maturity slice at a time. The Stochastic Volatility Inspired (SVI) model \cite{gatheral2004parsimonious} writes total variance as:
+\begin{equation}
+w(\kappa) = a + b\!\left[\rho(\kappa - m) + \sqrt{(\kappa - m)^{2} + \sigma^{2}}\right],
+\label{eq:svi}
+\end{equation}
+where the five parameters $\{a, b, \rho, m, \sigma\}$ are fit separately on each expiry slice, by minimising an unweighted squared error against the market total variance with a population-based global search (differential evolution) under bounds that keep the smile shape valid. The surface-level variant, SSVI \cite{gatheral2014arbitrage}, parameterises the whole surface at once through $w(\kappa, T) = \tfrac{\theta(T)}{2} \bigl(1 + \rho\phi(\theta)\kappa + \sqrt{(\phi(\theta)\kappa + \rho)^2 + (1-\rho^2)}\bigr)$, with $\theta(T) = \alpha T^\beta$ monotone in $T$; that monotonicity is what secures calendar consistency for free, at the price of a stiffer functional form.
+
+The Stochastic Alpha Beta Rho (SABR) model \cite{hagan2002managing} takes a different route, deriving the smile from an underlying stochastic process governed by $\{\alpha, \beta, \rho, \nu\}$, with $\beta = 0.5$ held fixed for equities, and we fit it slice by slice using the closed-form Hagan et al.\ approximation. In practice SABR is calibrated by bound-constrained quasi-Newton steps (L-BFGS-B) on the per-slice implied-volatility residuals, while SVI is calibrated by differential evolution on the total-variance residuals, and each of the 10--17 expiry slices on a given test day is treated this way.
+
+\textbf{Strengths of classical baselines.} Both models give parameters a trader can read off and interpret, both admit closed-form approximations that make calibration quick, and both carry over from one underlying to another with no retraining. SABR has long been the natural choice for interest-rate swaption smiles, whereas SVI handles the hyperbolic equity smiles of calm markets well.
+
+\textbf{Limitations.} Because every maturity slice is fit on its own, nothing ties the slices together and calendar consistency across maturities is not guaranteed. The standard fix is a monotone regression applied afterwards (a PAVA-style isotonic projection), but that step rewrites the fitted parameters in ways that resist interpretation and brings its own approximation error. The fixed functional forms also start to misfit when the skew shifts sharply, as it does around earnings or macro surprises. And neither model keeps any memory across days: each surface is rebuilt from scratch with no reference to the previous day's fit. SVI is slow in absolute terms as well, averaging 6143\,ms per test day on our hardware against 8.3\,ms for the trained GNN.
+
+\subsection{Current Research Directions}
+
+Machine-learning treatments of the volatility surface have come a long way since Hutchinson et al.\ \cite{hutchinson1994nonparametric}. Neural networks have since been pointed at model calibration \cite{hernandez2017model}, at joint surface fitting under no-arbitrage penalties \cite{ackerer2020deep}, and at deep hedging \cite{buhler2019deep}. What almost all of this work shares is that it views the surface as a flat bag of independent input--output pairs and sets aside the relationships between contracts at neighbouring strikes and maturities. Graph neural networks (GNNs) \cite{kipf2017semi,velickovic2018graph} have performed well on structured financial data \cite{matsunaga2019exploring,feng2019temporal}, yet we are not aware of any earlier use of them for volatility-surface construction in which the graph topology is itself dictated by no-arbitrage theory.
+
+This paper makes the following contributions: (1) we introduce a GNN-based framework for IVS construction that encodes no-arbitrage relationships directly as graph structure; (2) we propose a composite arbitrage-regularised objective that penalises calendar and butterfly violations jointly during training, so that the surface reaching any inference-time projection is already close to feasible; (3) we extend the framework to a spatio-temporal architecture
+for day-ahead surface forecasting; and (4) we show that embedding the calendar condition as a structural lower bound on attention reduces day-ahead violations further than the soft penalty alone, while stopping short of a formal guarantee, a negative result we regard as informative in its own right.
+
+\subsection{Methodological Contribution to Applied Artificial Intelligence}\label{sec:ai-contribution}
+
+Beyond the finance application, the paper makes a point about constraint-aware learning that is
+not specific to volatility surfaces. Three design decisions carry the methodological weight. The
+first is that the graph topology is not learned, and is not derived from correlation or from
+$k$-nearest neighbours in a generic feature space; it is read directly off the no-arbitrage
+conditions, so that the two relations along which the constraints are defined are exactly the two
+edge types along which messages pass. The inductive bias and the constraint therefore share a
+single structure. The second is that the penalties are not imposed on the network output. They are
+imposed on total variance $w = \sigma^2 T$, a monotone transform of the output whose convexity and
+monotonicity are what carry economic meaning, which keeps the penalty financially interpretable
+while remaining differentiable end to end. The third is that one constraint is moved out of the
+loss and into the architecture, as a lower bound on the attention paid to forward calendar edges.
+
+This last decision produces a result we consider the most transferable part of the study, and it
+is a negative one. Bounding attention weights does not bound the quantity that the constraint is
+about. Because the path from attention to predicted total variance runs through layer
+normalisation, an MLP decoder, and a softplus, a strictly positive floor on aggregation weights
+promotes monotonicity without implying it, and violations fall substantially (from 24.27 to 16.41
+per day) without reaching zero. Architectural constraints on intermediate representations should
+therefore not be reported as guarantees on outputs unless the intervening map is shown to preserve
+the ordering, a caution that applies to any attention model asked to respect a structural property.
+
+The work sits alongside a body of research on embedding known constraints into learned models,
+including physics-informed networks that place governing equations in the loss
+\cite{raissi2019physics,karniadakis2021physics}, architectures that guarantee monotonicity or
+convexity by construction \cite{sill1998monotonic,amos2017input}, and primal-dual treatments of
+constrained deep learning \cite{nandwani2019primal}. Our setting differs in that the constraint is
+relational rather than pointwise: it couples contracts across the surface, which is what motivates
+expressing it as graph structure in the first place.
+
+%%============================================================%%
+%% SECTION 2: LITERATURE SURVEY
+%%============================================================%%
+
+\section{Literature Survey}\label{sec:lit}
+
+\subsection{Review of Existing Methods}
+
+Table~\ref{tab:litreview} summarises the key prior works, their methodologies, and their
+principal advantages and limitations relevant to this study.
+
+\begin{table}[h]
+\caption{Literature survey: implied volatility surface modelling methods}
+\label{tab:litreview}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}p{2.8cm}p{3cm}p{3.5cm}p{4cm}}
+\toprule
+\textbf{Paper} & \textbf{Method} & \textbf{Approach} & \textbf{Pros / Cons (Observations)} \\
+\midrule
+Gatheral (2004) \cite{gatheral2004parsimonious} & SVI & 5-param per-slice fit in log-moneyness & Interpretable, fast; no cross-slice consistency \\
+Gatheral \& Jacquier (2014) \cite{gatheral2014arbitrage} & SSVI & Joint surface parameterisation & Arbitrage-free by construction; rigid functional form \\
+Hagan et al.\ (2002) \cite{hagan2002managing} & SABR & Stochastic process, per-slice closed form & Widely used; breaks down OTM, requires PAVA repair \\
+Fengler (2009) \cite{fengler2009arbitrage} & Shape-constrained splines & Non-parametric per-slice smoothing & Flexible; no calendar consistency across slices \\
+Dupire (1994) \cite{dupire1994pricing} & Local volatility & Consistent instantaneous vol surface & Globally consistent; unstable under perturbation \\
+Heston (1993) \cite{heston1993closed} & Stochastic vol & Mean-reverting variance, Fourier pricing & Term-structure fit; poor near-expiry skew \\
+Hutchinson et al.\ (1994) \cite{hutchinson1994nonparametric} & MLP & Nonparametric option pricing via NN & First NN approach; no arbitrage constraint \\
+Ackerer et al.\ (2020) \cite{ackerer2020deep} & Deep neural network & Joint surface fit with smoothness penalty & No-arbitrage penalties; flat architecture, no relational structure \\
+B{\"u}hler et al.\ (2019) \cite{buhler2019deep} & Deep hedging & RL/NN for hedging strategies & Model-free; not a surface construction method \\
+Kipf \& Welling (2017) \cite{kipf2017semi} & GCN & Spectral graph convolution & General graph learning; not applied to IVS \\
+Veli{\v{c}}kovi{\'c} et al.\ (2018) \cite{velickovic2018graph} & GAT & Attention-weighted neighbourhood aggregation & Dynamic edge weighting; no IVS application \\
+Brody et al.\ (2022) \cite{brody2022attentive} & GATv2 & Concatenated attention (more expressive) & Fixes GAT rank collapse; adopted here \\
+Yu et al.\ (2018) \cite{yu2018spatio} & ST-GCN & Spatial GNN + temporal recurrence & Strong traffic forecasting; not applied to finance \\
+Feng et al.\ (2019) \cite{feng2019temporal} & Relational GNN & Temporal relational stock ranking & GNN in finance; not volatility surface \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+
+\subsection{Constraint-Aware and Knowledge-Informed Learning}\label{sec:constraint-lit}
+
+A second body of work, largely outside finance, addresses the general problem of making a learned
+model respect known constraints. Physics-informed neural networks add the residual of a governing
+equation to the training objective, so that the solution is pulled toward physical admissibility
+without the constraint ever being enforced exactly \cite{raissi2019physics}; the broader programme
+of physics-informed machine learning surveys the trade-offs between soft penalties, hard
+architectural constraints, and hybrid schemes \cite{karniadakis2021physics}. The architectural
+route replaces the penalty with a functional form that cannot violate the property: monotonic
+networks constrain weight signs to guarantee monotonicity in chosen inputs \cite{sill1998monotonic},
+and input convex neural networks parameterise the network so that the output is convex in its
+inputs by construction \cite{amos2017input}. Between the two sits a line of work that treats
+training as constrained optimisation directly, using primal-dual updates so that constraint
+satisfaction is driven by learned multipliers rather than fixed weights \cite{nandwani2019primal}.
+
+Our objective is a soft-penalty scheme in this taxonomy, and the ArbConstrainedAttnGNN is an
+attempt at the architectural route applied to an attention mechanism rather than to the output
+map. Two features distinguish the volatility-surface setting from the cases above. The constraints
+are relational, holding between pairs and triples of contracts rather than pointwise in an input
+variable, which is what makes a graph the natural carrier. And they are defined on a transform of
+the output (total variance) rather than the output itself, so guarantees of the kind offered by
+convex or monotonic architectures do not transfer directly and would have to be re-derived through
+the transform.
+
+\subsection{Research Gaps, Challenges, and Motivation}
+
+The literature review reveals four systematic gaps that motivate this work.
+
+\textbf{Absence of relational structure.} Both classical parametric methods and existing neural
+approaches treat option contracts as independent data points or elements of a flat feature
+vector. No prior work models a daily option chain as a graph where edge topology directly
+reflects no-arbitrage structure: calendar edges encoding maturity ordering and moneyness edges
+encoding smile proximity.
+
+\textbf{Joint arbitrage enforcement.} Existing approaches either enforce no-arbitrage as a
+post-processing step (PAVA isotonic regression for calendar consistency, shape-constrained
+regression for butterfly consistency) or apply independent per-slice constraints. A unified
+learning objective that penalises both calendar and butterfly violations jointly across the full
+surface in a differentiable manner has not been demonstrated in a graph learning setting.
+
+\textbf{Temporal discontinuity.} Classical models are recalibrated from scratch each trading day,
+discarding all temporal information. Given that the IVS typically evolves as a smooth perturbation
+of the previous day's surface, this represents a substantial loss of predictive signal.
+Spatio-temporal GNNs \cite{yu2018spatio,wu2019graph} have not been applied to IVS forecasting.
+
+\textbf{Hard versus soft constraint embedding.} Soft-penalty approaches to no-arbitrage can be
+violated at inference time when the loss landscape is poorly conditioned, particularly during
+high-volatility regimes where the penalty term may be dominated by the deviation loss. Encoding the no-calendar-arbitrage condition as a structural constraint inside the attention mechanism, rather than as a penalty term, is an architectural direction we have not seen explored in the volatility-surface literature.
+
+%%============================================================%%
+%% SECTION 3: METHODOLOGY AND SYSTEM DESIGN
+%%============================================================%%
+
+\section{Methodology and System Design}\label{sec:method}
+
+Figure~\ref{fig:framework} gives the end-to-end view of the system, from raw option chains through
+to evaluation; the subsections that follow take each stage in turn.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  stage/.style={draw, rounded corners=3pt, align=center, text width=2.9cm,
+                minimum height=1.15cm, inner sep=3pt, font=\scriptsize},
+  lossbox/.style={draw, rounded corners=3pt, align=center, text width=6.2cm,
+                  minimum height=0.9cm, inner sep=3pt, font=\scriptsize, fill=yellow!12},
+  >=Stealth
+]
+\node[stage, fill=green!12]  (d1) at (0,0)      {Raw option chains\\ (AAPL, SPY)};
+\node[stage, fill=green!12]  (d2) at (3.7,0)    {Liquidity filtering,\\ split adjustment,\\ chronological split};
+\node[stage, fill=blue!12]   (d3) at (7.4,0)    {Daily graph construction:\\ moneyness $k$-NN and\\ calendar edges};
+\node[stage, fill=orange!12] (m1) at (0,-2.4)   {GATv2 encoder\\ (4 layers, edge-type\\ embedding)};
+\node[stage, fill=purple!12] (m2) at (3.7,-2.4) {MLP decoder\\ (predicted IV)};
+\node[stage, fill=red!12]    (m3) at (7.4,-2.4) {Inference-time\\ projection\\ (Sec.~\ref{sec:projection})};
+\node[stage, fill=gray!12]   (e1) at (7.4,-4.6) {Evaluation: MAE,\\ violation counts,\\ robust tests};
+\node[lossbox] (ls) at (1.85,-4.6) {Arbitrage-regularised objective\\ $\lambda_s\mathcal{L}_{\mathrm{smooth}} + \lambda_c\mathcal{L}_{\mathrm{cal}} + \lambda_b\mathcal{L}_{\mathrm{btf}} + \lambda_d\mathcal{L}_{\mathrm{dev}}$};
+\draw[->, thick] (d1)--(d2);
+\draw[->, thick] (d2)--(d3);
+\draw[->, thick] (d3.south) -- ++(0,-0.62) -| (m1.north);
+\draw[->, thick] (m1)--(m2);
+\draw[->, thick] (m2)--(m3);
+\draw[->, thick] (m3)--(e1);
+\draw[->, thick] (m2.south) -- (ls.north -| m2.south);
+\draw[->, dashed, thick] (ls.west) -- ++(-0.75,0) |- (m1.west);
+\end{tikzpicture}
+\caption{End-to-end framework. Raw end-of-day option chains are filtered and split
+chronologically, then each trading day is converted into a graph whose moneyness edges connect
+contracts within an expiry slice and whose directed calendar edges connect same-strike contracts
+across adjacent maturities. A GATv2 encoder and MLP decoder produce per-contract implied
+volatilities. During training (dashed path) the composite arbitrage-regularised objective supplies
+gradients to the encoder and decoder. At inference the prediction passes through the projection
+step of Section~\ref{sec:projection} before evaluation, so all reported GNN figures are
+post-projection.}
+\label{fig:framework}
+\end{figure*}
+
+
+\subsection{Data Preprocessing and Fairness Considerations}
+
+\subsubsection{Raw Data and Filtering}
+
+Our raw data is the public Kaggle dataset \textit{AAPL Option Chains - Q1 2016 to Q1 2023} released by Graupe \cite{graupe2023aapl}, a record of end-of-day AAPL option-chain snapshots running from January 2016 through March 2023 and shipped as two CSV files split at the year 2020. Once the call options are extracted, the merged file holds 1{,}563{,}515 records over January 2016 to March 2023. Apple's 4-for-1 split on 28 August 2020 is picked up by a price-continuity test (the pre- to post-split spot ratio falls in $(3.5, 4.5)$) and undone by dividing every post-split strike and spot by four. The implied volatilities themselves are left unchanged by this rescaling, because implied volatility is homogeneous of degree zero under a common scaling of strike and spot.
+
+\subsubsection{Liquidity and Stale Quote Filtering}
+
+To keep the sample clean and comparable from day to day, we pass the quotes through a sequence of filters aimed at wide spreads, stale prints, and thin contracts:
+\begin{enumerate}
+\item Remove contracts with non-positive implied volatility ($\sigma \leq 0$).
+\item Remove contracts with non-positive bid price ($\mathrm{bid} \leq 0$), which eliminates stale or untradeable quotes.
+\item Remove contracts where $\mathrm{ask} < \mathrm{bid}$ (crossed markets, indicative of data errors).
+\item Remove contracts where the bid-ask spread exceeds 50\% of mid-price, eliminating illiquid deep OTM and very short-dated contracts.
+\item Retain only contracts with $T \in [7/365, 2.0]$ years (excluding sub-weekly contracts prone to model breakdown).
+\item Remove duplicate $(date, expiration, strike)$ triples.
+\end{enumerate}
+
+The sequential filters reduce 1{,}563{,}515 call-option records to 1{,}150{,}199 contracts, a
+73.6\% retention rate. The stage-by-stage counts are: non-positive IV removed
+($\rightarrow 1{,}456{,}796$), non-positive bid removed ($\rightarrow 1{,}326{,}757$), crossed
+markets removed ($\rightarrow 1{,}325{,}439$), spread $>50\%$ removed ($\rightarrow 1{,}256{,}752$),
+maturity outside $[7\text{d}, 2\text{y}]$ removed ($\rightarrow 1{,}150{,}199$), and duplicate
+triples removed (no change). The positive-bid filter accounts for the largest single reduction
+(roughly 130{,}000 contracts), targeting zero-liquidity contracts that would distort surface
+calibration. The 50\% spread cut is loose on purpose: it keeps anything with a genuine two-sided market and discards only the deep out-of-the-money options whose quoted spreads can run past 100\% of mid and say almost nothing about price.
+
+\subsubsection{Baseline Calibration Fairness}
+
+All baselines are fit to the same per-test-day maturity slices and evaluated with the
+arbitrage-counting functions used for the GNN, ensuring strict comparability. Each model is fit
+with an unweighted (ordinary least-squares) objective: SVI and SSVI minimise squared error in
+\emph{total-variance} space ($w = \sigma^2 T$), while SABR minimises squared error in
+\emph{implied-volatility} space. SVI is calibrated per slice by bound-constrained differential
+evolution (\texttt{scipy.optimize.differential\_evolution}, population-based global search, fixed
+seed, \texttt{maxiter}=100); SABR (with $\beta = 0.5$ fixed and free parameters
+$\{\alpha, \rho, \nu\}$) and SSVI are calibrated by bound-constrained L-BFGS-B
+(\texttt{scipy.optimize.minimize}) from a single fixed initialisation, SSVI with a function
+tolerance of $10^{-12}$ and SABR with the default tolerance. No random restarts are used.
+Parameter bounds enforce valid smile shapes ($b > 0$, $|\rho| < 1$ for SVI; $\alpha > 0$,
+$\nu > 0$ for SABR). A maturity slice with fewer than five contracts, or for which the optimiser
+reports failure, falls back to the raw market-observed implied volatilities for that slice rather
+than a fitted curve. On the test set SVI succeeds on 5{,}116 of 5{,}592 slices (91.5\%) and SABR
+on 5{,}575 (99.7\%). Arbitrage violation counts are computed using identical functions applied to
+all models, ensuring direct comparability.
+
+\subsection{Graph Construction}
+
+Each daily option chain is converted to a PyTorch Geometric \texttt{Data} object using two edge
+types that encode the no-arbitrage structure of the surface (Figure~\ref{fig:architecture}).
+
+\textbf{Node features.} Each node corresponds to one option contract and carries a
+five-dimensional feature vector: log-moneyness $\kappa = \ln(K/S)$, time to maturity $T$, implied
+volatility $\sigma$, bid-ask spread percentage, and log-volume. All features are standardised
+(zero mean, unit variance) using a \texttt{StandardScaler} fitted on the training set only and
+applied without recomputation to the validation and test sets. Standardisation rather than
+min--max scaling is used so that heavy-tailed features (log-volume, spread) do not compress the
+dynamic range of the implied-volatility feature.
+
+\textbf{Moneyness edges (Type 0).} Within each expiry slice, a $k$-nearest neighbour graph
+($k=5$) is constructed in log-moneyness space. These undirected edges enable message passing
+along the volatility smile dimension, promoting intra-slice smoothing. The neighbour count $k=5$
+balances smile connectivity against graph density; a sensitivity sweep over
+$k \in \{3,5,8,12,20\}$ (Section~\ref{sec:sensitivity}) confirms that violation counts and
+accuracy are stable across this range.
+
+\textbf{Calendar edges (Type 1).} For each unique strike $K$, adjacent-maturity contract pairs
+$(T_i, T_j)$ with $T_i < T_j$ are connected by a directed forward edge (direction $+1$, target of
+the calendar penalty) and a reverse edge (direction $-1$, participates in message passing only).
+Only forward edges incur the calendar penalty, correcting an implementation error in earlier work
+where bidirectional penalisation halved the effective constraint strength. Calendar edges use
+exact strike matching: a directed edge is created only between contracts that share the same
+strike $K$ at adjacent maturities, so calendar consistency is enforced at fixed strike rather than
+fixed log-moneyness. Strikes present at one maturity but absent at an adjacent one contribute no
+calendar edge and are never interpolated.
+
+Algorithm~\ref{alg:graphbuild} summarises the construction procedure.
+
+\begin{figure*}[t]
+\centering
+
+\begin{minipage}[t]{0.54\textwidth}
+\centering
+\begin{tikzpicture}[
+    node/.style={circle, draw, fill=blue!15, minimum size=6mm, inner sep=0pt},
+    edge1/.style={gray, thick},
+    >=Stealth
+]
+\node at (1.8,1.9) {\small\textbf{Moneyness Edges (Type 0)}};
+\node[node] (a1) at (0,0.8)   {};
+\node[node] (a2) at (0.9,0.8) {};
+\node[node] (a3) at (1.8,0.8) {};
+\node[node] (a4) at (2.7,0.8) {};
+\node[node] (a5) at (3.6,0.8) {};
+\draw[edge1] (a1)--(a2);
+\draw[edge1] (a2)--(a3);
+\draw[edge1] (a3)--(a4);
+\draw[edge1] (a4)--(a5);
+\node[font=\small] at (1.8,0.2)  {Single expiry slice};
+\node[font=\scriptsize] at (1.8,-0.35)
+    {$[\kappa,\;T,\;\sigma,\;\mathrm{spread},\;\log(\mathrm{vol})]$};
+\end{tikzpicture}
+\end{minipage}%
+\hfill
+\begin{minipage}[t]{0.42\textwidth}
+\centering
+\begin{tikzpicture}[
+    node/.style={circle, draw, fill=blue!15, minimum size=6mm, inner sep=0pt},
+    edge2/.style={->, thick, black},
+    edge3/.style={->, dashed, thick, gray},
+    >=Stealth
+]
+\node at (1.5,2.6) {\small\textbf{Calendar Edges (Type 1)}};
+\node[node] (u1) at (0,2)   {};
+\node[node] (u2) at (1.5,2) {};
+\node[node] (u3) at (3,2)   {};
+\node[node] (l1) at (0,0)   {};
+\node[node] (l2) at (1.5,0) {};
+\node[node] (l3) at (3,0)   {};
+\node[font=\small] at (-0.7,2) {$T_2$};
+\node[font=\small] at (-0.7,0) {$T_1$};
+\draw[edge2] (l1)--(u1);
+\draw[edge2] (l2)--(u2);
+\draw[edge2] (l3)--(u3);
+\draw[edge3] (u1)--(l1);
+\draw[edge3] (u2)--(l2);
+\draw[edge3] (u3)--(l3);
+\node[font=\small] at (1.5,-0.55) {Directed maturity connections};
+\end{tikzpicture}
+\end{minipage}
+
+\vspace{1em}
+
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners=4pt, minimum height=7mm,
+                minimum width=2.6cm, inner sep=4pt, font=\small},
+    >=Stealth
+]
+\node[box, fill=green!10]  (p1) at (0,0)    {Option Chain Data};
+\node[box, fill=orange!10] (p2) at (3.4,0)  {GATv2 Encoder};
+\node[box, fill=purple!10] (p3) at (6.8,0)  {MLP Decoder};
+\node[box, fill=red!10]    (p4) at (10.2,0) {Predicted IV};
+\draw[->, thick] (p1)--(p2);
+\draw[->, thick] (p2)--(p3);
+\draw[->, thick] (p3)--(p4);
+\end{tikzpicture}
+
+\caption{Graph construction for a single daily option chain snapshot.
+\textit{Left}: within each expiry slice, contracts are connected by $k$-NN moneyness edges
+(Type~0, undirected, grey) that propagate smile information along the moneyness axis.
+\textit{Right}: across adjacent maturities, directed calendar edges (Type~1, black arrows)
+connect same-strike contracts from shorter to longer maturity ($T_i \to T_j$, $T_i < T_j$),
+encoding the no-calendar-arbitrage direction; reverse edges (dashed) participate in message
+passing only. The overall pipeline (bottom) shows option data entering the GATv2 encoder,
+producing node embeddings decoded by the MLP head to predicted implied volatilities. Node
+feature vector: $[\kappa,\;T,\;\sigma,\;\mathrm{spread},\;\log\text{-vol}]$.}
+\label{fig:architecture}
+\end{figure*}
+
+\begin{algorithm}
+\caption{Daily option chain to PyTorch Geometric graph}\label{alg:graphbuild}
+\begin{algorithmic}[1]
+\Require Snapshot $\mathcal{S}_t = \{(\kappa_i, T_i, \sigma_i, \ldots)\}$, $k_{\mathrm{nn}} = 5$
+\Ensure PyTorch Geometric \texttt{Data} object $G_t$
+\State Normalise features using training-set StandardScaler
+\State Initialise $\mathcal{E} \leftarrow \emptyset$
+\For{each expiry $e$ in $\mathcal{S}_t$}
+  \State $\mathcal{S}_e \leftarrow$ contracts with expiration $= e$
+  \State Add $k_{\mathrm{nn}}$-NN edges in $\kappa$-space (type 0, dir 0)
+\EndFor
+\For{each unique strike $K$ in $\mathcal{S}_t$}
+  \State Sort contracts by $T$ ascending
+  \For{adjacent pairs $(a, b)$ with $T_a < T_b$}
+    \State Add forward edge $a \to b$: type 1, dir $+1$
+    \State Add reverse edge $b \to a$: type 1, dir $-1$
+  \EndFor
+\EndFor
+\State \Return \texttt{Data}($x$, edge\_index, edge\_type, edge\_dir, expiry\_idx, $T_{\mathrm{raw}}$)
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Model Architectures}
+
+\subsubsection{VolatilityGNN (Static)}
+
+The static model is a four-layer GATv2Conv network \cite{brody2022attentive}. We prefer GATv2 to the original GAT \cite{velickovic2018graph} because it concatenates the source and target features before scoring attention, which removes the rank-collapse problem that lets the original formulation assign distinct node pairs the very same attention score. This directional
+sensitivity is particularly valuable for calendar edges, where the ordering between shorter- and
+longer-dated maturities carries explicit financial meaning.
+
+The attention coefficient from node $i$ to node $j$ is:
+\begin{equation}
+\alpha_{ij} = \frac{\exp\!\left(\mathbf{a}^{\top}\mathrm{LeakyReLU}\!\left(\mathbf{W}[\mathbf{h}_i \| \mathbf{h}_j]\right)\right)}{\sum_{k \in \mathcal{N}(i)} \exp\!\left(\mathbf{a}^{\top}\mathrm{LeakyReLU}\!\left(\mathbf{W}[\mathbf{h}_i \| \mathbf{h}_k]\right)\right)},
+\label{eq:gatv2}
+\end{equation}
+where $\mathbf{W}$ is a learnable weight matrix and $\mathbf{a}$ is a learnable attention vector.
+A learnable edge-type embedding maps each of the two edge types to a 16-dimensional vector, passed
+as the \texttt{edge\_attr} argument to each GATv2Conv layer so that attention weights differ
+between smile and calendar edges. Each layer sits inside a pre-norm residual block:
+$\mathbf{h} \leftarrow \mathrm{LayerNorm}(\mathbf{h} + \mathrm{GATv2}(\mathbf{h}))$. An MLP
+decoder (Linear $\to$ GELU $\to$ Dropout $\to$ Linear) maps the final 128-dimensional embedding
+to a scalar prediction in standardised feature space; the standardisation is inverted
+($\hat{\sigma} = z\,\sigma_{\mathrm{IV}} + \mu_{\mathrm{IV}}$) to recover raw implied volatility.
+Total trainable parameters: 151{,}457.
+
+\subsubsection{TemporalVolGNN (Spatio-Temporal)}
+
+To capture temporal continuity, the static model is extended with a fixed $15 \times 11$
+log-moneyness $\times$ maturity grid (165 nodes) that maintains consistent node identities across
+trading days. Market-observed implied volatilities are interpolated onto this grid using a radial
+basis function (thin-plate-spline) interpolator \cite{wu2019graph}. A node-level GRU cell updates:
+\begin{equation}
+\mathbf{h}_{t,i} = \mathrm{GRUCell}(\mathbf{z}_{t,i},\; \mathbf{h}_{t-1,i}),
+\label{eq:gru}
+\end{equation}
+where $\mathbf{z}_{t,i}$ is the spatial embedding from the GATv2 encoder on day $t$. The output
+head applies a softplus activation to ensure total variance predictions are strictly positive.
+Training uses Truncated Backpropagation Through Time (TBPTT) with a window of 20 consecutive
+trading days, with hidden states detached at window boundaries to prevent gradient explosion.
+
+\subsubsection{ArbConstrainedAttnGNN (Structural Attention Constraint)}
+
+This architecture encodes the no-calendar-arbitrage condition structurally rather than via a loss
+penalty. A two-stage processing block applies a second dynamic attention stage after the GATv2
+encoder, enforcing a lower bound $\varepsilon > 0$ on attention weights assigned to forward
+calendar edges:
+\begin{equation}
+\alpha^{\mathrm{cal}}_{ij} = \varepsilon + \mathrm{softplus}\!\left(\mathbf{a}^{\top}[\mathbf{h}_i \| \mathbf{h}_j]\right),
+\label{eq:hardconstraint}
+\end{equation}
+where $\varepsilon = 0.05$ is a fixed lower bound on forward calendar-edge attention. This
+guarantees that every shorter-maturity node always contributes at least $\varepsilon$ to its
+longer-maturity neighbour's representation, structurally encoding monotonicity in the forward pass
+rather than as a penalty. The dynamic attention matrix $A_t$ recorded at each inference step is
+fully interpretable as a per-day propagation kernel.
+
+It is important to note that this constraint applies to the attention weights (the aggregation mechanism), not directly to the predicted total variance values. Consequently, violations are reduced empirically to 16.41 per day but not to zero by construction. Section~\ref{sec:projection} describes the isotonic and convexity projection that is applied on top of this architecture at inference, and explains why even an exact projection leaves a non-zero contract-level violation count.
+
+\subsubsection{RegimeConditionedVolGNN and PatchTransformerVolGNN}
+
+Two further architectures are introduced. The \textit{RegimeConditionedVolGNN} augments the node
+feature vector with a 17-dimensional Fourier time encoding (eight learnable frequency pairs plus a
+constant term) whose frequencies are conditioned on a latent volatility regime
+($r \in \{0, 1, 2\}$ corresponding to low/medium/high ATM IV terciles). An auxiliary regime
+classification head trains jointly with the main model. The \textit{PatchTransformerVolGNN}
+replaces the GRU temporal encoder with a patch-based Transformer operating on a rolling 20-day
+buffer of spatial embeddings, split into four non-overlapping patches of length 5 and processed
+with multi-head self-attention plus surface positional encoding.
+
+\subsubsection{Non-Graph Baselines}
+
+To isolate the contribution of graph structure from general model capacity, two additional
+baselines are included. A multi-layer perceptron (MLP) with three hidden layers of sizes 128, 64,
+and 32 units maps the same five-dimensional contract feature vector to a predicted implied
+volatility without any neighbourhood aggregation. A Random Forest (RF) regressor with 100
+estimators and a maximum tree depth of 14 is trained on the same features. Both baselines are
+trained and evaluated on the same chronological splits as the GNN models.
+
+\subsection{Composite Arbitrage-Regularised Objective}
+
+The training objective simultaneously enforces all structural constraints:
+\begin{equation}
+\mathcal{L} = \lambda_s \mathcal{L}_{\mathrm{smooth}} + \lambda_c \mathcal{L}_{\mathrm{cal}} + \lambda_b \mathcal{L}_{\mathrm{btf}} + \lambda_d \mathcal{L}_{\mathrm{dev}},
+\label{eq:loss}
+\end{equation}
+with weights $\lambda_s = 0.1$, $\lambda_c = 2.0$, $\lambda_b = 5.0$, $\lambda_d = 1.5$. The higher
+butterfly weight reflects the greater financial severity of negative risk-neutral densities. The
+objective is unsupervised in its structural terms (the calendar, butterfly, and smoothness
+penalties require no labels) but weakly supervised in its deviation term, which uses the
+market-observed implied volatility as a target. We therefore describe it as arbitrage-regularised
+rather than purely unsupervised.
+
+The \textit{smoothness loss} penalises roughness along moneyness edges:
+$\mathcal{L}_{\mathrm{smooth}} = |\mathcal{E}|^{-1}\sum_{(i,j)\in\mathcal{E}}(\hat{\sigma}_i - \hat{\sigma}_j)^2$.
+
+The \textit{calendar loss} penalises forward-edge violations in total variance space:
+$\mathcal{L}_{\mathrm{cal}} = |\mathcal{E}^+|^{-1}\sum_{(i,j)\in\mathcal{E}^+}\mathrm{ReLU}(w_i - w_j)$,
+where $w_k = \hat{\sigma}_k^2 \cdot T_k$ and $\mathcal{E}^+$ denotes forward calendar edges only.
+
+The \textit{butterfly loss} penalises negative second-order finite differences of total variance
+in log-moneyness within each expiry group.
+
+The \textit{deviation loss} is the weighted mean absolute error between the model's scaled prediction and the market implied volatility (feature index 2). Because that same market-observed implied volatility is also one of the five node features, the deviation term makes the static task one of arbitrage-aware denoising: the network is pulled toward the observed surface while the structural penalties remove its arbitrage. We return to what this means for reading the static error in the baseline comparison of Section~\ref{sec:results}.
+
+All penalty terms operate in total variance space and are fully differentiable with respect to model parameters, enabling end-to-end gradient-based optimisation. Section~\ref{sec:projection} describes the projection that is nonetheless applied on top of the trained model at inference, and states precisely what it does and does not guarantee. A sensitivity sweep over $\lambda_c \in \{0.25, 0.5, 1.0, 2.0, 4.0\}$ and
+$\lambda_b \in \{0.5, 1.0, 2.5, 5.0, 10.0\}$ on a 200-graph subset confirms that the chosen values
+lie within a stable plateau.
+
+\subsection{Training Configuration and Complexity Analysis}
+
+We optimise with Adam at a learning rate of $10^{-3}$, a weight decay of $10^{-4}$, and gradients clipped to norm 1.0, and we halve the learning rate through ReduceLROnPlateau whenever validation stalls for 10 epochs (down to a floor of $10^{-5}$). Every random seed (Python, NumPy, PyTorch, CUDA) is pinned to 42, and the static model runs for 100 epochs over mini-batches of 16 daily graphs.
+
+\textbf{Complexity analysis.} Graph construction scales as $\mathcal{O}(N_d \log N_d)$ per day
+(dominated by the $k$-NN computation in log-moneyness), where $N_d$ is the number of contracts on
+day $d$ (mean 630, maximum $\sim$1,500). Each GATv2Conv layer operates in
+$\mathcal{O}(N_d \cdot d_h + |\mathcal{E}_d| \cdot d_h)$ time, where $d_h = 128$ and
+$|\mathcal{E}_d|$ is the number of edges (1,500--12,000 per day). For the static model over 100
+epochs on 1,253 training days, total training complexity is
+$\mathcal{O}(100 \cdot 1253 \cdot (N_d d_h + |\mathcal{E}_d| d_h))$. The temporal model adds
+$\mathcal{O}(N_g \cdot d_h^2)$ per day for the GRU update, where $N_g = 165$ grid nodes. All
+experiments ran on a single NVIDIA CUDA-capable GPU.
+
+
+\subsection{Inference-Time Projection}\label{sec:projection}
+
+The trained models are not used raw at inference. A projection step sits between the network
+output and every number reported in Section~\ref{sec:results}, and we describe it here because it
+bounds what the method can claim.
+
+For the static VolatilityGNN, the decoder output is inverted to raw implied volatility and then
+passed through a per-expiry convexity projection. Within each expiry slice the total variance
+sequence $w = \hat{\sigma}^{2} T$ is projected onto the nearest convex sequence in log-moneyness by
+a small quadratic program, with a convex quadratic fit as fallback when that program does not
+solve. This addresses the butterfly condition only, and it acts slice by slice, so the calendar
+coupling across maturities is left untouched.
+
+For the grid-based day-ahead models, the predicted total variance on the $15 \times 11$ grid is
+first made non-decreasing in maturity along each log-moneyness column by isotonic regression, and
+then made convex in log-moneyness within each maturity slice by applying the pool-adjacent-violators
+algorithm to the first differences. The projected grid satisfies both conditions at the grid nodes.
+Values are then mapped back to traded contract coordinates by interpolation, and it is this mapping
+that allows violations to reappear in the contract-level counts we report.
+
+Two consequences follow, and we state them rather than leave them implicit. First, every GNN figure
+in this paper is a post-projection figure. The contribution of the arbitrage-regularised objective
+is therefore that it delivers a surface already close to feasible before projection, and not that
+it dispenses with projection. Second, because violations are counted at contract level while the
+grid projection acts at node level, an exact projection can coexist with a non-zero violation
+count. That is the mechanism behind the residual 16.41 calendar violations per day discussed in
+Section~\ref{sec:hardconstraint}. % TODO: \ref{sec:hardconstraint} has no matching \label; point it at the ArbConstrainedAttnGNN subsection
+
+\subsection{Arbitrage Violation Measurement}
+
+Calendar violations are counted as the number of same-strike adjacent-maturity pairs $(i, j)$
+with $T_i < T_j$ for which $w_i > w_j$ in the model output. Butterfly violations count moneyness
+triplets within each expiry slice for which the second-order finite difference of total variance
+is negative. This is the standard criterion that follows from the Breeden--Litzenberger formula \cite{breeden1978prices}: butterfly arbitrage is absent exactly when the risk-neutral density $q(K,T) \propto \partial^2 C / \partial K^2$ stays non-negative everywhere, which on a discretised log-moneyness grid amounts to the finite differences of $w$ never going negative. Identical counting functions are applied to the GNN outputs and the SVI/SABR
+calibrations, ensuring strict comparability.
+
+\subsection{Implementation and Reproducibility}\label{sec:repro}
+
+The implementation is in Python, using PyTorch and PyTorch Geometric for the graph models,
+\texttt{scipy.optimize} for the SVI, SSVI, and SABR calibrations, and \texttt{scikit-learn} for the
+MLP and Random Forest baselines. Exact library versions are pinned in the environment specification
+released with the code, so that the reported figures can be reproduced against the same dependency
+set rather than against whichever versions are current at the time of reading.
+
+Every source of randomness is fixed. Seeds are set to 42 across Python, NumPy, PyTorch, and CUDA;
+the differential evolution used for SVI runs from a fixed seed; SABR and SSVI start from a single
+fixed initialisation with no random restarts. Training used one NVIDIA CUDA-capable GPU. The
+chronological split is defined by calendar date rather than by a random partition, so it is
+reproduced exactly by re-running the filtering code on the same source files.
+
+The release comprises the preprocessing and filtering pipeline, the graph construction code, all
+model definitions, the training and evaluation scripts for the AAPL and SPY studies, the ablation
+and sensitivity sweeps, the statistical testing code, and the projection routines described in
+Section~\ref{sec:projection}. Reported tables are regenerated by the released scripts from the
+cleaned datasets, and the intermediate per-day result files are released alongside them so that the
+statistical tests can be re-run without repeating training.
+
+%%============================================================%%
+%% SECTION 4: RESULTS AND DISCUSSION
+%%============================================================%%
+
+\section{Results and Discussion}\label{sec:results}
+
+\subsection{Dataset Description}
+
+The dataset comprises AAPL (Apple Inc., NASDAQ) call option chains sourced from the publicly
+available Kaggle repository \textit{AAPL Option Chains - Q1 2016 to Q1 2023}
+\cite{graupe2023aapl}, covering January 2016 to March 2023. After preprocessing and filtering, the
+cleaned dataset contains 1,150,199 contracts across 1,823 trading days. The mean number of
+contracts per day is $\sim$630 ($\sigma \approx 186$), reflecting growth in AAPL's options market
+over the study period. The mean number of expiry dates per day is $\sim$15.
+
+The chronological train/validation/test split is:
+\begin{itemize}
+\item \textbf{Train}: 2016--2020 (1,253 days, $\sim$739,000 contracts)
+\item \textbf{Validation}: 2021 (252 days)
+\item \textbf{Test}: 2022--2023 (318 days, $\sim$218,000 contracts)
+\end{itemize}
+
+Strict chronological partitioning prevents look-ahead bias. All normalisation scalers are fitted
+on the training set and applied without recomputation to the validation and test sets.
+
+\subsection{Arbitrage Violations in Raw Market Data}
+
+Before any model correction, raw AAPL market data exhibits a mean of $28.30 \pm 23.56$ calendar
+violations and $208.12 \pm 91.51$ butterfly violations per day across all 1,823 trading days
+(Figure~\ref{fig:arb_raw}). Both metrics spike sharply during the COVID-19 shock (March 2020:
+$>$171 calendar and $>$600 butterfly violations/day) and the Federal Reserve rate-hiking cycle
+(2022), confirming that producing arbitrage-consistent surfaces is non-trivial and practically
+important. (On the 2022--2023 test set specifically, the corresponding means are 32.46 calendar
+and 245.63 butterfly violations per day, reflecting the elevated volatility of that period;
+test-set baseline comparisons in Table~\ref{tab:results} use these test-set figures.)
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig_arb_raw.png}
+\caption{Daily arbitrage violation counts in raw AAPL option chain data (2016--2023).
+\textit{Top}: calendar violations (same-strike adjacent-maturity pairs violating total variance
+monotonicity). \textit{Bottom}: butterfly violations (negative second-difference triplets within
+each expiry slice). Both series peak during the COVID-19 shock of 2020--2021 and remain elevated
+through the 2022 rate-hiking cycle. Mean $\pm$ std across all 1,823 trading days: calendar
+$28.30 \pm 23.56$, butterfly $208.12 \pm 91.51$.}
+\label{fig:arb_raw}
+\end{figure}
+
+\subsection{Static GNN Results}
+
+\subsubsection{Training Convergence}
+
+The VolatilityGNN training and validation losses decrease over the first $\sim$40 epochs and
+largely plateau thereafter (Figure~\ref{fig:training_loss}); the deviation (market-fit) term
+shows the largest absolute reduction and the butterfly term decreases steadily, while the small
+smoothness and calendar-arbitrage terms rise to a plateau as the model trades a marginal amount
+of consistency for fit. The best validation checkpoint is reached at epoch 99, and validation
+loss tracks below training loss throughout (consistent with dropout regularisation), with no
+sign of overfitting.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig_training_loss.png}
+\caption{VolatilityGNN training diagnostics over 100 epochs (mini-batch size 16, 1,253 training
+days). The first panel shows the total loss (training in blue, validation in magenta); the
+remaining panels show the individual loss components (Equation~\ref{eq:loss}) and the learning-rate
+schedule. The vertical dashed line marks the best validation checkpoint (epoch 99). The deviation
+(market-fit) term shows the largest absolute reduction and the butterfly term decreases steadily;
+the smoothness and calendar-arbitrage terms, both small in magnitude, rise to a plateau,
+reflecting the trade-off between surface fit and arbitrage consistency during training.}
+\label{fig:training_loss}
+\end{figure}
+
+\subsubsection{Test Set Performance}
+
+On the 2022--2023 test set (318 days), the static GNN achieves a mean absolute error of
+$0.0275 \pm 0.0166$ in implied volatility units (Figure~\ref{fig:surface_3d}). The standard
+deviation reflects day-to-day variability in surface complexity and market conditions. The largest
+errors occur at deep out-of-the-money short-dated contracts (least liquid, highest noise), while
+the near-ATM region exhibits the lowest errors, consistent with the deviation loss weighting
+toward high-sensitivity contracts.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig_surface_3d.png}
+\caption{Implied volatility surfaces on a representative test day (2023-02-03). \textit{Top row}:
+fitted IV surfaces over the $(\kappa, T)$ grid for the raw market, the GNN, SVI, and SABR.
+\textit{Bottom row}: signed difference ($\Delta$IV) heatmaps for GNN$-$Market, SABR$-$Market,
+SVI$-$Market, and GNN$-$SVI (red positive, blue negative; the dashed line marks ATM). The GNN
+smooths the irregular market surface while preserving the overall skew and term structure; its
+largest adjustments fall in the illiquid short-dated deep-OTM wings.}
+\label{fig:surface_3d}
+\end{figure}
+
+\subsection{Baseline Comparison}
+
+Table~\ref{tab:results} reports the static task and Table~\ref{tab:dayahead} the day-ahead task. We separate them because the two are not like-for-like: static models see the test day, day-ahead models do not, and placing both in a single ranking invites exactly the comparison that should not be made.
+
+\begin{table}[h]
+\caption{Static-task performance on the AAPL 2022--2023 test set (318 days). All models are
+evaluated on contemporaneous test-day data. Values are mean $\pm$ std across test days. GNN
+predictions include the inference-time convexity projection of Section~\ref{sec:projection}.}
+\label{tab:results}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}lccc}
+\toprule
+\textbf{Model} & \textbf{MAE (IV)} & \textbf{Cal.\ Viol./Day} & \textbf{BF Viol./Day} \\
+\midrule
+Market (raw)  & n/a                          & $32.46 \pm 24.12$ & $245.63 \pm 33.18$ \\
+SVI           & $0.0359 \pm 0.0175$          & $60.69 \pm 36.84$ & $58.22 \pm 24.88$  \\
+SSVI          & $0.0857 \pm 0.0536$          & $0.00 \pm 0.00$   & $31.55 \pm 36.06$  \\
+SABR          & $0.1403 \pm 0.0347$          & $70.71 \pm 33.28$ & $87.73 \pm 39.08$  \\
+MLP           & $0.1294 \pm 0.0348$          & $93.39 \pm 21.14$ & $260.21 \pm 27.29$ \\
+Random Forest & $0.7198 \pm 0.1105$          & $150.88 \pm 18.72$& $220.65 \pm 27.63$ \\
+VolatilityGNN & $\mathbf{0.0275 \pm 0.0166}$ & $46.85 \pm 28.01$ & $92.18 \pm 48.03$  \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\begin{table}[h]
+\caption{Day-ahead performance on the AAPL 2022--2023 test set (318 days). Day-ahead models
+forecast the next surface from the current day's graph state alone and never see test-day data.
+SVI and SABR are recalibrated on test-day data and are therefore an optimistic reference rather
+than a like-for-like comparison. MAE is mean $\pm$ std across test days; violation counts are
+per-day means, since per-day dispersion was recorded only for MAE in this evaluation. The
+grid-based models include the inference-time isotonic and PAVA projection of
+Section~\ref{sec:projection}.}
+\label{tab:dayahead}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}lccc}
+\toprule
+\textbf{Model} & \textbf{MAE (IV)} & \textbf{Cal.\ Viol./Day} & \textbf{BF Viol./Day} \\
+\midrule
+SVI (recal., reference)  & $0.0355 \pm 0.0162$ & $60.53$ & $65.37$  \\
+SABR (recal., reference) & $0.1400 \pm 0.0343$ & $70.66$ & $99.41$  \\
+\midrule
+TemporalVolGNN           & $\mathbf{0.0973 \pm 0.0297}$ & $24.27$ & $135.63$ \\
+RegimeConditionedVolGNN  & $0.1045 \pm 0.0388$ & $19.51$ & $143.71$ \\
+PatchTransformerVolGNN   & $0.1192 \pm 0.1773$ & $19.55$ & $137.76$ \\
+ArbConstrainedAttnGNN    & $0.1049 \pm 0.0299$ & $\mathbf{16.41}$ & $\mathbf{134.27}$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+SVI achieves lower MAE than the GNN on individual low-volatility days where the true smile is
+close to the hyperbolic shape that SVI assumes. However, SVI produces 60.69 calendar violations
+per day, concentrated on days where the term structure inverts, a condition the fixed SVI
+parameterisation cannot represent without violating monotonicity. SABR produces even more calendar
+violations (70.71/day) because its smile approximation deteriorates for deep OTM strikes where the
+Hagan et al.\ formula loses accuracy.
+
+SSVI achieves zero calendar violations by construction (the $\theta(T) = \alpha T^\beta$ parameterisation is monotone by design) but at the cost of substantially higher MAE ($0.0857$ versus $0.0275$ for the GNN), illustrating the trade-off between rigid constraint enforcement and surface-fitting quality. The practical choice between the two is therefore explicit: SSVI is the right tool when a hard zero-calendar-violation guarantee is required and its higher error can be tolerated, whereas the GNN is the right tool when accuracy is the priority and a moderate, soft-penalised violation rate is acceptable. Our structurally constrained variant is the attempt to narrow that calendar gap without SSVI's rigidity, reaching 16.41 calendar violations per day on the harder day-ahead task while retaining far better accuracy than the rigid parameterisation. The MLP and Random Forest baselines, lacking any relational structure,
+produce among the largest violation counts, confirming that the GNN's improvement over the MLP
+baseline ($46.85$ versus $93.39$ calendar violations/day, a 49.8\% reduction; $p < 0.001$,
+Wilcoxon, rank-biserial $-0.949$) arises from graph structure rather than from model capacity
+alone.
+
+Regarding butterfly violations, the static GNN reduces violations by 62.5\% relative to raw market
+data ($92.18$ versus $245.63$/day; $p < 0.001$, moving-block bootstrap 95\% CI $[-164.6,-142.0]$).
+As on the static task, SVI retains fewer butterfly violations ($58.22$/day) than the GNN through
+its parametric per-slice smoothness; the GNN's butterfly penalty is a soft constraint and can be
+dominated by the deviation loss in stressed regimes. This trade-off is a known limitation of
+soft-penalty approaches and motivates the structurally constrained architecture (ArbConstrainedAttnGNN). We
+note that on the static task the GNN also produces more calendar violations than the raw market
+quotes ($46.85$ versus $32.46$); its advantage is in jointly reducing both violation types relative to the parametric baselines and in dramatically reducing butterfly violations relative to raw data, not in dominating every baseline on every metric.
+
+\textbf{Reading the static error.} Because each contract's market-observed implied volatility is itself one of the five node features, the static MAE is best read as a fidelity measure, how closely a method tracks the observed surface while clearing arbitrage, rather than as out-of-sample prediction. This suits the static task, which is a surface-repair problem: the raw arbitrage-laden surface goes in and a cleaned surface that stays near it comes out, so the informative quantity is the joint reading of MAE against violation counts laid out in Table~\ref{tab:results}. Two points guard against the natural objection that the model simply copies its input. First, access to the implied-volatility feature does not on its own yield a low error: the MLP baseline receives the identical five-feature vector and still records 0.1294, well above the GNN's 0.0275, so the GNN's fidelity comes from its graph-structured smoothing and not from a trivial copy. Second, the day-ahead task removes the question altogether, since the next day's surface is never an input; the day-ahead errors in Table~\ref{tab:dayahead} are therefore the clean predictive evaluation, and they are where the forecasting claims rest.
+
+\textbf{Inference speed.} A single GNN forward pass requires a mean of 8.3\,ms per test day, compared with 6143.5\,ms for per-slice SVI calibration (roughly 737$\times$ slower) and 481.5\,ms for SABR (58$\times$). We state the measurement scope explicitly, since it is otherwise easy to misread: the GNN figure times only the forward pass on a pre-built graph and excludes both graph construction and the inference-time projection of Section~\ref{sec:projection}, whereas the SVI and SABR figures time a complete per-day calibration. Graph construction is $\mathcal{O}(N_d \log N_d)$ and is amortised across every model that consumes the graph, but a strictly end-to-end comparison would narrow the reported gap. The large SVI factor partly reflects our
+use of population-based differential evolution for robust SVI calibration; against a purely local
+optimiser the gap would narrow, but the qualitative conclusion, that a single trained network
+amortises the per-day calibration cost of parametric models, holds.
+
+\subsection{Ablation Studies and Component Contribution}\label{sec:ablation}
+
+To assess the contribution of each component, we conduct an ablation in which each design choice is
+removed or modified in turn (Table~\ref{tab:ablation}). For tractability each variant is trained on
+an identical 600-graph subset for 80 epochs and evaluated on a fixed 150-day test subset; lower is
+better on all three metrics. Because this is a fixed-budget comparison, the ``Full'' row is not
+directly comparable to the 100-epoch, full-training-set model of Table~\ref{tab:results}.
+
+\begin{table}[h]
+\caption{Ablation on AAPL (fixed-budget retrain: 600 graphs, 80 epochs, 150-day test subset).}
+\label{tab:ablation}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}lccc}
+\toprule
+\textbf{Variant} & \textbf{Cal.\ viol.} & \textbf{BF viol.} & \textbf{MAE} \\
+\midrule
+Full VolatilityGNN          & \textbf{43.13} & 86.45 & 0.0363 \\
+$-$ calendar edges          & 50.63 & 107.29 & 0.0301 \\
+$-$ moneyness edges         & 67.73 & 106.65 & 0.0655 \\
+$-$ edge-type embedding     & 52.37 & 85.71 & 0.0330 \\
+$-$ calendar loss ($\lambda_c{=}0$)   & 48.85 & 96.75 & 0.0304 \\
+$-$ butterfly loss ($\lambda_b{=}0$)  & 56.67 & 98.05 & 0.0372 \\
+GAT instead of GATv2        & 65.35 & 104.88 & 0.0550 \\
+SpatialOnly (no edges)      & 56.61 & 81.01 & 0.0359 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The full model attains the lowest calendar-violation count (43.13/day), and removing any single
+component increases it: dropping calendar edges (50.63), the calendar loss (48.85), the edge-type
+embedding (52.37), or all edges (56.61) each degrades calendar consistency, confirming that every
+component contributes to the primary objective. The choice of GATv2 over GAT is strongly
+supported: the plain-GAT variant is markedly worse on both calendar violations (65.35 vs 43.13)
+and MAE (0.0550 vs 0.0363), a 34\% degradation on each. Moneyness edges are essential for accuracy:
+removing them produces the worst MAE in the table (0.0655). Each loss term reduces its targeted
+violation type, with the butterfly penalty lowering butterfly violations (86.45 with vs 98.05
+without).
+
+Two effects are worth stating plainly. First, the constraint-free variants achieve marginally
+lower MAE than the full model (e.g.\ 0.0301 without calendar edges versus 0.0363 for the full
+model). This is the intended accuracy--consistency trade-off: enforcing calendar monotonicity
+costs a small amount of point accuracy in exchange for substantially fewer calendar violations,
+the property the method targets. Second, the no-edge SpatialOnly variant attains a slightly lower
+butterfly count (81.01) and a near-identical MAE (0.0359); we therefore do not claim the full model
+is uniformly optimal on every metric, but rather that it is the only configuration that minimises
+calendar violations while keeping MAE within noise of the best variant. The SpatialOnly row removes every edge, and with no edges there is no message passing between contracts, so it is in effect a graph-free model trained on the same inputs. It therefore isolates how much the graph structure itself contributes, while the plain multi-layer perceptron on identical features is reported under the main protocol in Table~\ref{tab:results}.
+
+\subsection{Hyperparameter Sensitivity}\label{sec:sensitivity}
+
+A sensitivity sweep over the moneyness neighbour count $k \in \{3,5,8,12,20\}$
+(Table~\ref{tab:ksens}) shows that calendar violations remain within a narrow band (45--52), MAE
+within 0.034--0.041, and butterfly violations decline modestly as $k$ grows (denser smile
+connectivity smooths each slice). No single $k$ dominates across all three metrics; the model is
+therefore robust to this choice, and $k=5$ is retained as a balance between smile connectivity and
+graph density. A corresponding sweep over the loss weights $\lambda_c$ and $\lambda_b$ on a
+200-graph subset likewise leaves violation counts and MAE within a stable band, indicating the
+objective is not finely tuned to the chosen weights.
+
+\begin{table}[h]
+\caption{Sensitivity to the moneyness $k$-NN neighbour count on AAPL (fixed-budget retrain, as in
+Table~\ref{tab:ablation}). $k=5$ is the value used throughout.}
+\label{tab:ksens}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}cccc}
+\toprule
+\textbf{$k$} & \textbf{Cal.\ viol.} & \textbf{BF viol.} & \textbf{MAE} \\
+\midrule
+3  & 45.05 & 103.01 & 0.0375 \\
+5  & 48.03 & 82.89  & 0.0407 \\
+8  & 48.06 & 78.47  & 0.0388 \\
+12 & 47.70 & 86.42  & 0.0366 \\
+20 & 51.79 & 75.77  & 0.0337 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Extended Evaluation Metrics}\label{sec:extended}
+
+To address the practitioner perspective we report metrics beyond aggregate MAE and violation
+counts (Table~\ref{tab:extended}). The GNN attains the lowest error in the at-the-money band
+($0.0100$), at short maturities ($0.0396$), and under vega weighting ($0.0088$), and the lowest
+dollar pricing RMSE among non-degenerate models ($\$0.31$ per contract), confirming that its
+accuracy advantage concentrates in the economically important, high-sensitivity region rather than
+being an artefact of fitting illiquid wings. Bid--ask interval coverage is comparable to SVI
+(28.7\% versus 27.3\%; raw mid-quotes achieve 31.4\% by construction). On violation \emph{severity}
+(mean magnitude, not count) the GNN is competitive with SVI on calendar ($0.0237$ versus $0.0220$)
+and better on butterfly ($0.0009$ versus $0.0023$), indicating that the residual GNN calendar
+violations it does produce are individually small.
+
+\begin{table}[h]
+\caption{Extended evaluation metrics on the AAPL test set (318 days). ATM band $|\kappa|<0.05$;
+short maturity $\le 60$ days. VW-MAE is vega-weighted MAE; BA coverage is the fraction of
+predictions inside the market bid--ask interval; price RMSE is in dollars; severity is the mean
+magnitude of each violation (not its count).}
+\label{tab:extended}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}lccccccc}
+\toprule
+\textbf{Model} & \textbf{ATM MAE} & \textbf{Short-T} & \textbf{Long-T} & \textbf{VW-MAE} & \textbf{BA cov.} & \textbf{Price RMSE} & \textbf{Cal.\ sev.} \\
+\midrule
+Market & 0.0000 & 0.0000 & 0.0000 & 0.0000 & 31.4\% & 0.0000 & 0.0432 \\
+GNN    & \textbf{0.0100} & \textbf{0.0396} & 0.0205 & \textbf{0.0088} & 28.7\% & \textbf{0.3145} & 0.0237 \\
+SVI    & 0.0222 & 0.0587 & 0.0226 & 0.0112 & 27.3\% & 0.4031 & 0.0220 \\
+SSVI   & 0.0678 & 0.1631 & 0.0432 & 0.0331 & 20.5\% & 1.0225 & \textbf{0.0000} \\
+SABR   & 0.1530 & 0.2400 & 0.0858 & 0.1007 & 13.5\% & 3.0678 & 0.0113 \\
+MLP    & 0.0546 & 0.1621 & 0.1076 & 0.0469 & 13.1\% & 1.7580 & 0.0192 \\
+RF     & 0.4317 & 0.7957 & 0.6654 & 0.2532 & 5.0\%  & 16.7486 & 0.5548 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Cross-Asset Validation on SPY}\label{sec:spy}
+
+To test whether the framework generalises beyond a single underlying, we apply the identical
+pipeline (graph construction, architecture, objective, and training protocol, with no
+hyperparameter changes) to SPY (S\&P~500 ETF) call options over 2020--2022. The SPY chains come from a second public Kaggle dataset released by the same contributor as the AAPL data \cite{graupe2023spy}, covering January 2020 to December 2022 as end-of-day quotes recorded at the 4:00\,pm close, with one row per contract strike and expiration. Using a source curated by the same author keeps the two studies comparable at the level of the raw feed, and the chains are passed through exactly the same filtering code as the AAPL data, with the same 50\% spread threshold, the same $[7\text{d}, 2\text{y}]$ maturity window, and the same duplicate handling. After the same liquidity filters, the SPY dataset comprises 2{,}728{,}542 contracts across 758 trading days (mean
+$\sim$3{,}600 contracts/day, roughly six times AAPL's chain density), split chronologically into
+530 training, 114 validation, and 114 test days. Table~\ref{tab:spy} reports the 2022 test
+results. The GNN attains the lowest test MAE of any model ($0.0167$), and unlike on AAPL it beats
+SVI on all three headline metrics: calendar violations ($314.0$ versus $521.9$), butterfly
+violations ($207.9$ versus $279.5$), and MAE ($0.0167$ versus $0.0273$). As on AAPL, the GNN
+produces more calendar violations than the raw market quotes but dramatically fewer butterfly
+violations ($207.9$ versus $1347.4$, an 84.6\% reduction), reflecting the much rougher raw SPY
+surface. Absolute violation counts are not comparable across assets (SPY's denser chain has many
+more candidate violation sites), so the relevant comparison is the GNN's consistent advantage over
+the parametric baselines within each asset. These results indicate the no-arbitrage graph formulation generalises across underlyings and option-chain densities without retuning. We note SPY
+tracks the S\&P~500 index; validation on listed SPX index options is left to future work.
+
+\begin{table}[h]
+\caption{Cross-asset validation on SPY (S\&P~500 ETF) call options, 2022 test set (114 days). The framework generalises without modification: the GNN attains the lowest MAE and fewer calendar and butterfly violations than SVI. Mean $\pm$ std across test days.}
+\label{tab:spy}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}lccc}
+\toprule
+\textbf{Model} & \textbf{MAE (IV)} & \textbf{Cal.\ Viol./Day} & \textbf{BF Viol./Day} \\
+\midrule
+Market (raw)  & n/a                          & $159.77 \pm 80.20$  & $1347.38 \pm 185.58$ \\
+SVI           & $0.0273 \pm 0.0100$          & $521.93 \pm 215.18$ & $279.53 \pm 101.83$ \\
+SSVI          & $0.1099 \pm 0.0599$          & $0.00 \pm 0.00$     & $223.71 \pm 167.55$ \\
+SABR          & $0.1190 \pm 0.0243$          & $419.19 \pm 152.08$ & $145.08 \pm 61.04$ \\
+MLP           & $0.0669 \pm 0.0192$          & $356.06 \pm 108.64$ & $1260.16 \pm 170.17$ \\
+Random Forest & $0.5852 \pm 0.0634$          & $432.69 \pm 60.22$  & $1070.78 \pm 141.34$ \\
+VolatilityGNN & $\mathbf{0.0167 \pm 0.0100}$ & $\mathbf{314.03 \pm 137.44}$ & $207.94 \pm 76.01$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Statistical Significance and Volatility Regime Analysis}
+
+\subsubsection{Why Volatility Regimes Matter}
+
+Regime shifts are a basic fact of life in equity options. When ATM IV sits below the lower training tercile ($\approx 0.24$), smiles stay tame and the parametric models cope perfectly well. When it climbs above the upper tercile ($\approx 0.30$), as it did through COVID-19 and the Fed hiking cycle, the smile picks up sharp near-term skew, the term structure can invert, and the surface moves fast enough from day to day to put real strain on a fixed functional form.
+Regimes are defined by ATM IV terciles computed on the training set only ($q_{0.33} = 0.2408$,
+$q_{0.67} = 0.3029$). The 2022--2023 test period is entirely medium- and high-volatility: it
+contains 108 medium-regime and 210 high-regime days and \emph{no} low-regime days, so the regime
+comparison below is restricted to the medium and high regimes.
+
+\subsubsection{Regime Case Studies}
+
+Representative test days are selected from the medium and high ATM IV terciles. In the
+\textit{high-volatility} case (a 2022 Fed-driven stress event), the GNN-based models produce
+substantially fewer calendar violations than SVI and SABR, because the GATv2 attention mechanism
+dynamically redistributes information flow across the surface topology in response to changing
+conditions. SVI and SABR, locked into their fixed functional forms, produce severe cross-slice
+inconsistencies when the term structure inverts (Figure~\ref{fig:regime_comparison}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig_regime_comparison.png}
+\caption{Model performance broken down by volatility regime. Regimes are defined by ATM IV
+terciles computed on the training set: low (ATM IV $< 0.2408$, $N=0$ test days), medium
+($0.2408 \leq$ ATM IV $< 0.3029$, $N=108$ test days), and high (ATM IV $\geq 0.3029$, $N=210$ test
+days). \textit{Left panels}: mean calendar violations per day $\pm$ std. \textit{Right panels}:
+mean MAE. The GNN produces the fewest calendar violations of the three models in both regimes;
+its accuracy margin over SABR is most pronounced in the high-volatility regime, where the
+parametric functional forms break down under term-structure inversion.}
+\label{fig:regime_comparison}
+\end{figure}
+
+\subsubsection{Robust Significance Tests}
+
+Because per-day violation counts and errors are non-normal and serially correlated, we use
+distribution-free and autocorrelation-robust procedures (Table~\ref{tab:stats}). Wilcoxon
+signed-rank tests confirm every static comparison at $p < 10^{-29}$, with matched-pairs
+rank-biserial effect sizes that are large for calendar violations and MAE. Moving-block bootstrap
+confidence intervals (block length 5 trading days, chosen to preserve weekly autocorrelation)
+exclude zero for all comparisons, including the GNN's advantage over SVI and SABR on calendar
+violations and the GNN's large reduction in butterfly violations versus raw market data. For the
+day-ahead task we apply Diebold--Mariano tests with Newey--West HAC variance and the
+Harvey--Leybourne--Newbold small-sample correction (Table~\ref{tab:dm}): the ArbConstrainedAttnGNN
+and TemporalVolGNN both achieve significantly lower calendar-violation loss than recalibrated SVI
+($p < 0.001$), and the structurally constrained variant significantly improves on the soft-penalty temporal model in calendar loss, at a small cost in MAE.
+
+\begin{table}[h]
+\caption{Robust significance tests, GNN versus baselines, AAPL test set ($N=318$ days). Wilcoxon
+signed-rank $p$-values with matched-pairs rank-biserial effect sizes; 95\% confidence intervals
+from a moving-block bootstrap (block length 5 trading days). Negative mean difference $=$ GNN has
+fewer violations / lower error.}
+\label{tab:stats}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}llcccc}
+\toprule
+\textbf{Comparison} & \textbf{Metric} & \textbf{Wilcoxon $p$} & \textbf{Rank-bis.} & \textbf{Mean diff.} & \textbf{95\% CI} \\
+\midrule
+GNN vs SVI    & Calendar  & $2.1\times10^{-32}$ & $-0.778$ & $-13.84$ & $[-16.33,\,-11.18]$ \\
+GNN vs SVI    & Butterfly & $5.8\times10^{-36}$ & $+0.814$ & $+33.97$ & $[+26.80,\,+41.61]$ \\
+GNN vs SVI    & MAE       & $9.9\times10^{-48}$ & $-0.939$ & $-0.008$ & $[-0.010,\,-0.007]$ \\
+GNN vs SABR   & Calendar  & $7.5\times10^{-33}$ & $-0.776$ & $-23.86$ & $[-28.11,\,-19.66]$ \\
+GNN vs SABR   & Butterfly & $2.9\times10^{-2}$  & $+0.143$ & $+4.45$  & $[+0.33,\,+8.67]$ \\
+GNN vs SABR   & MAE       & $6.9\times10^{-54}$ & $-1.000$ & $-0.113$ & $[-0.119,\,-0.107]$ \\
+GNN vs MLP    & Calendar  & $9.4\times10^{-49}$ & $-0.949$ & $-46.54$ & $[-52.17,\,-40.92]$ \\
+GNN vs Market & Calendar  & $7.6\times10^{-30}$ & $+0.742$ & $+14.39$ & $[+11.43,\,+17.46]$ \\
+GNN vs Market & Butterfly & $2.3\times10^{-53}$ & $-0.997$ & $-153.45$ & $[-164.59,\,-142.03]$ \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\begin{table}[h]
+\caption{Diebold--Mariano tests for day-ahead forecasts (AAPL, $N=317$ pairs), with Newey--West
+HAC variance and the Harvey--Leybourne--Newbold small-sample correction. Negative DM with
+``better $=$ A'' means model A has significantly lower loss.}
+\label{tab:dm}
+\begin{tabular*}{\textwidth}{@{\extracolsep\fill}lllccc}
+\toprule
+\textbf{Model A} & \textbf{Model B} & \textbf{Loss} & \textbf{DM} & \textbf{$p$} & \textbf{Better} \\
+\midrule
+ArbConstrainedGNN & SVI            & Cal.\ viol.\ & $-13.28$ & $<0.001$ & A \\
+TemporalVolGNN    & SVI            & Cal.\ viol.\ & $-9.39$  & $<0.001$ & A \\
+ArbConstrainedGNN & TemporalVolGNN & Cal.\ viol.\ & $-5.86$  & $<0.001$ & A \\
+ArbConstrainedGNN & TemporalVolGNN & MAE          & $+6.53$  & $<0.001$ & B \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Generalisation and Limitations}
+
+
+The ArbConstrainedAttnGNN's hard lower bound ($\varepsilon = 0.05$) applies to the attention
+aggregation weights, ensuring each shorter-maturity node always contributes to its longer-maturity
+neighbour's representation. This \textit{structurally promotes} monotonicity in total variance but
+does \textit{not} guarantee zero violations at the output level, because the relationship between
+attention weights and predicted total variances passes through nonlinear transformations (layer
+normalisation, MLP decoder, softplus activation). The empirical result (16.41 violations/day versus
+24.27 for the soft-penalty baseline) confirms the mechanism is effective in reducing violations. As set out in Section~\ref{sec:projection}, an isotonic (PAVA) projection is in fact already applied to the grid-based day-ahead models, and it renders the surface calendar-consistent on the 165-node grid itself. Violations nevertheless survive in the reported counts because those counts are evaluated on the traded contracts, and interpolating from grid nodes back to contract coordinates can reintroduce inversions. A guarantee at contract level would therefore require applying the projection directly to contract-level total variance per strike, or an output parameterisation that enforces monotonicity by construction (for example a cumulative softmax). Both are directions for future work.
+
+Several limitations bound the claims of this study. (i) On the static task the GNN produces more
+calendar violations than the raw market quotes ($46.85$ versus $32.46$/day) and more butterfly
+violations than SVI ($92.18$ versus $58.22$); the method's advantage is in jointly reducing both
+violation types relative to the parametric models and in dramatically reducing butterfly violations
+relative to raw data, not in dominating every baseline on every metric. (ii) The soft penalty does
+not guarantee an arbitrage-free output; the structurally constrained architecture reduces but does not eliminate violations, and a formal guarantee would require an output-side monotone projection.
+(iii) Day-ahead MAE is substantially higher than static MAE for all models, including ours; the
+temporal models trade point accuracy for forecast capability and arbitrage consistency. (iv) The
+fixed $15\times11$ surface grid introduces quantisation error for contracts far from the nearest
+node. (v) Training is per-asset; cross-asset generalisation is demonstrated by re-training on SPY, not by weight transfer. (vi) The ablation and $k/\lambda$ sensitivity sweeps use fixed-budget subset
+retraining for tractability, so their absolute numbers are internally comparable but not identical
+to the full-training-set headline results.
+
+The bid-ask spread filter (50\% of mid) handles the most severe illiquidity. Transaction costs are
+not explicitly modelled as they are downstream of surface construction. For practitioners applying
+this framework to actual trading decisions, the deviation loss could be augmented with a bid-ask
+spread weight so that the model fitting favours the liquid mid-market region.
+
+\subsection{Practical Implications}\label{sec:practical}
+
+Three points follow for a desk that would actually deploy this. The first concerns where the method belongs in a pricing stack. It is a surface-repair component,
+not a forecasting engine: it consumes a raw arbitrage-laden chain and returns a cleaned surface
+that stays close to observed quotes, which is the step that normally sits between a market data
+feed and any downstream pricing, hedging, or Value-at-Risk calculation. The static results should
+be read in that light, as fidelity under a consistency constraint rather than as predictive
+accuracy.
+
+The second concerns cost. A forward pass is milliseconds against seconds for per-slice SVI
+calibration, so the marginal cost of refreshing a surface is small enough that intraday refresh
+becomes practical where a full parametric recalibration would not. That advantage is real but it is
+an amortisation argument: it presumes a trained model, and the training cost, the per-asset
+retraining requirement, and the graph construction excluded from the timing in
+Section~\ref{sec:results} all have to be carried somewhere.
+
+The third concerns what a user must add. The method reduces violations but does not eliminate them,
+so any downstream application that needs a hard guarantee, for instance risk-neutral density
+extraction or exotic pricing that breaks on negative densities, should apply a contract-level
+monotone and convex projection on the output rather than relying on the model alone. Where a hard
+calendar guarantee matters more than accuracy, SSVI remains the appropriate choice, and the
+comparison in Table~\ref{tab:results} is best read as a menu rather than a ranking. Transaction
+costs are not modelled here, and a practitioner weighting the deviation loss by bid-ask spread or
+by vega would align the fit more closely with the region where quotes are actionable.
+
+%%============================================================%%
+%% SECTION 5: CONCLUSION AND FUTURE WORK
+%%============================================================%%
+
+\section{Conclusion and Future Work}\label{sec:conclusion}
+
+This paper introduced a graph neural network framework for reducing arbitrage violations in implied volatility surfaces built from equity options data, applied to seven years of AAPL call options (1,150,199 contracts, 1,823 trading days). The central contribution is a reformulation of IVS construction as a graph learning problem, where individual option contracts serve as nodes and
+directed edges encode no-arbitrage relationships. A GATv2-based architecture trained with a composite arbitrage-regularised objective reduces, but does not remove, reliance on post-calibration arbitrage repair: a lightweight inference-time projection is retained, and residual violations persist in the reported counts.
+
+On the 2022--2023 test set (318 days), the static VolatilityGNN achieved $\mathrm{MAE} = 0.0275 \pm 0.0166$ in implied volatility, reducing calendar violations by 22.8\% versus SVI ($46.85$ versus $60.69$/day; $p < 0.001$) and 33.7\% versus SABR, and reducing butterfly
+violations by 62.5\% versus raw market data. The framework generalised to SPY index-ETF options without retuning, where it achieved the lowest test MAE and beat SVI on calendar, butterfly, and MAE simultaneously. The TemporalVolGNN demonstrated that day-ahead surface forecasting from only
+the current day's graph state (24.27 calendar violations/day) outperforms fully recalibrated
+classical baselines (60.53--70.66/day) on the strictly harder task, while maintaining MAE
+comparable to SABR. The ArbConstrainedAttnGNN achieved the strongest result at 16.41 calendar
+violations/day (72.9\% reduction versus recalibrated SVI), indicating that a structural lower bound on calendar attention enforces the property more effectively than the soft penalty alone, although neither approach eliminates violations. Compared with MLP and Random Forest baselines trained on the same
+features, the GNN reduces calendar violations by 49.8\% versus MLP ($p < 0.001$), confirming that
+the improvement derives from graph structure rather than model capacity.
+
+These results indicate that graph-structured learning is a principled and practically competitive approach to IVS modelling that addresses fundamental limitations of classical parametric methods: the inability to jointly enforce arbitrage constraints across the full surface,
+the absence of temporal memory, and sensitivity to functional form misspecification during regime
+transitions. We are explicit that the method does not yet provide a formal no-arbitrage guarantee
+and, on the static task, does not dominate the parametric baselines on every individual metric.
+
+This research work can be extended to multi asset generalization, which constructs a multi asset graph.The option contracts from correlated underlyings can be jointly modelled with inter asset edges weighted by equity correlation or common factor exposure. This enables effective propagation of information across correlated smiles during sector-wide events. An adaptive mesh placing nodes at the most liquid contract locations would reduce quantization error while maintaining temporal node identity. % TODO: the next sentence was cut off in the source manuscript ("...intraday updates as an online learning extension that u"); complete it
+One may also work on intraday updates as an online learning extension that u
+
+\begin{comment}
+
+
+\textbf{Multi-asset generalisation.} Constructing a multi-asset graph where option contracts from
+correlated underlyings are jointly modelled, with inter-asset edges weighted by equity correlation
+or common factor exposure, would enable propagation of information across correlated smiles during
+sector-wide events.
+
+\textbf{Adaptive surface grid.} The fixed log-moneyness $\times$ maturity grid introduces
+quantisation error for contracts far from the nearest node.
+
+\textbf{Vega-weighted loss.} Weighting each contract's deviation penalty by its Black--Scholes vega
+would bias the model toward accuracy in the highest-sensitivity near-ATM region, better aligning
+the training objective with practitioner preferences.
+
+\textbf{Formal arbitrage guarantee.} The isotonic projection of Section~\ref{sec:projection} currently acts on grid nodes, after which interpolation back to contract coordinates can reintroduce inversions. Applying that projection directly to contract-level total variance per strike, or adopting an output parameterisation with monotonicity built in (for example a cumulative softmax), would remove the residual calendar violations the present scheme leaves behind.
+
+\textbf{Uncertainty quantification.} Bayesian extensions (Monte Carlo dropout, deep ensembles)
+would produce confidence intervals around predicted implied volatilities, enabling propagation of
+model uncertainty into downstream risk calculations.
+
+\textbf{Intraday updates.} An online learning extension that updates the model's hidden state after
+each quote update, rather than once per day, would provide real-time arbitrage-consistent surface
+estimates for high-frequency market-making applications.
+
+\textbf{Cross-market transfer learning.} Pretrained GNN weights from AAPL or SPY could be
+transferred to underlyings with limited data history, with fine-tuning on smaller target datasets.
+\end{comment}
+%%============================================================%%
+%% DECLARATIONS
+%%============================================================%%
+
+\section*{Declarations}
+
+\textbf{Funding.} Not applicable.
+
+\textbf{Conflict of interest.} The authors declare no conflict of interest.
+
+\textbf{Ethics approval.} Not applicable.
+
+\textbf{Consent for publication.} Not applicable.
+
+\textbf{Data availability.} The AAPL option chain data is the publicly available Kaggle dataset \textit{AAPL Option Chains - Q1 2016 to Q1 2023} by Graupe \cite{graupe2023aapl}, accessible at \url{https://www.kaggle.com/datasets/kylegraupe/aapl-options-data-2016-2020}. The SPY option chain data is the publicly available Kaggle dataset \textit{SPY Option Chains - Q1 2020 to Q4 2022} by the same contributor \cite{graupe2023spy}, accessible at \url{https://www.kaggle.com/datasets/kylegraupe/spy-daily-eod-options-quotes-2020-2022}. Both raw sources are third-party and redistributed under their original terms. The cleaned and filtered datasets produced by our pipeline, together with the per-day intermediate result files used for the statistical tests, will be released with the code upon publication.
+
+\textbf{Code availability.} The complete implementation will be released publicly upon publication under an open-source licence, comprising the preprocessing and filtering pipeline, the graph construction code, all model definitions, the training and evaluation scripts for both the AAPL and SPY studies, the SVI, SSVI, and SABR calibration routines, the ablation and sensitivity sweeps, the projection routines of Section~\ref{sec:projection}, and the statistical testing code. A pinned environment specification, the fixed random seeds, and the scripts that regenerate every table in this paper are included, as detailed in Section~\ref{sec:repro}.
+
+\textbf{CRediT authorship contribution statement.} \textbf{Anvesha Sachin Churi:} Conceptualization, Methodology, Software, Validation, Formal analysis, Investigation, Data curation, Visualization, Writing -- original draft. \textbf{Annapurna J:} Supervision, Project administration, Writing -- review \& editing.
+
+%%============================================================%%
+%% REFERENCES
+%%============================================================%%
+
+\begin{thebibliography}{99}
+
+\bibitem{ackerer2020deep}
+Ackerer D, Tagasovska N, Vatter T (2020) Deep smoothing of the implied volatility surface. Adv Neural Inf Process Syst 33:11552--11563. arXiv:1906.05065
+
+\bibitem{amos2017input}
+Amos B, Xu L, Kolter JZ (2017) Input convex neural networks. Proc 34th Int Conf Mach Learn (ICML), PMLR 70:146--155. arXiv:1609.07152
+
+\bibitem{black1973pricing}
+Black F, Scholes M (1973) The pricing of options and corporate liabilities. J Polit Econ 81(3):637--654
+
+\bibitem{breeden1978prices}
+Breeden DT, Litzenberger RH (1978) Prices of state-contingent claims implicit in option prices. J Bus 51(4):621--651
+
+\bibitem{brody2022attentive}
+Brody S, Alon U, Yahav E (2022) How attentive are graph attention networks? Int Conf Learn Represent (ICLR 2022). arXiv:2105.14491
+
+\bibitem{buhler2019deep}
+B{\"u}hler H, Gonon L, Teichmann J, Wood B (2019) Deep hedging. Quant Finance 19(8):1271--1291
+
+\bibitem{cont2002dynamics}
+Cont R, da Fonseca J (2002) Dynamics of implied volatility surfaces. Quant Finance 2(1):45--60
+
+\bibitem{dupire1994pricing}
+Dupire B (1994) Pricing with a smile. Risk 7(1):18--20
+
+\bibitem{feng2019temporal}
+Feng F, He X, Wang X, Luo C, Liu Y, Chua T-S (2019) Temporal relational ranking for stock prediction. ACM Trans Inf Syst 37(2):27:1--27:30
+
+\bibitem{fengler2009arbitrage}
+Fengler MR (2009) Arbitrage-free smoothing of the implied volatility surface. Quant Finance 9(4):417--428
+
+\bibitem{gatheral2004parsimonious}
+Gatheral J (2004) A parsimonious arbitrage-free implied volatility parameterization with application to the valuation of volatility derivatives. Presentation at Global Derivatives and Risk Management, Madrid
+
+\bibitem{gatheral2014arbitrage}
+Gatheral J, Jacquier A (2014) Arbitrage-free SVI volatility surfaces. Quant Finance 14(1):59--71
+
+\bibitem{graupe2023aapl}
+Graupe K (2023) AAPL option chains - Q1 2016 to Q1 2023. Kaggle.
+\url{https://www.kaggle.com/datasets/kylegraupe/aapl-options-data-2016-2020}.
+Accessed 2023
+
+\bibitem{graupe2023spy}
+Graupe K (2023) SPY option chains - Q1 2020 to Q4 2022. Kaggle.
+\url{https://www.kaggle.com/datasets/kylegraupe/spy-daily-eod-options-quotes-2020-2022}.
+Accessed 2023
+
+\bibitem{hagan2002managing}
+Hagan PS, Kumar D, Lesniewski AS, Woodward DE (2002) Managing smile risk. Wilmott Mag Sep:84--108
+
+\bibitem{hernandez2017model}
+Hernandez A (2017) Model calibration with neural networks. Risk
+
+\bibitem{heston1993closed}
+Heston SL (1993) A closed-form solution for options with stochastic volatility with applications to bond and currency options. Rev Financ Stud 6(2):327--343
+
+\bibitem{hutchinson1994nonparametric}
+Hutchinson JM, Lo AW, Poggio T (1994) A nonparametric approach to pricing and hedging derivative securities via learning networks. J Finance 49(3):851--889
+
+\bibitem{karniadakis2021physics}
+Karniadakis GE, Kevrekidis IG, Lu L, Perdikaris P, Wang S, Yang L (2021) Physics-informed machine learning. Nat Rev Phys 3(6):422--440
+
+\bibitem{kipf2017semi}
+Kipf TN, Welling M (2017) Semi-supervised classification with graph convolutional networks. Int Conf Learn Represent (ICLR). arXiv:1609.02907
+
+\bibitem{matsunaga2019exploring}
+Matsunaga D, Suzumura T, Takahashi T (2019) Exploring graph neural networks for stock market predictions with rolling window analysis. arXiv:1907.10908
+
+\bibitem{nandwani2019primal}
+Nandwani Y, Pathak A, Singla P (2019) A primal-dual formulation for deep learning with constraints. Adv Neural Inf Process Syst 32:12157--12168
+
+\bibitem{raissi2019physics}
+Raissi M, Perdikaris P, Karniadakis GE (2019) Physics-informed neural networks: a deep learning framework for solving forward and inverse problems involving nonlinear partial differential equations. J Comput Phys 378:686--707
+
+\bibitem{sill1998monotonic}
+Sill J (1998) Monotonic networks. Adv Neural Inf Process Syst 10:661--667
+
+\bibitem{velickovic2018graph}
+Veli{\v{c}}kovi{\'c} P, Cucurull G, Casanova A, Romero A, Li{\`o} P, Bengio Y (2018) Graph attention networks. Int Conf Learn Represent (ICLR). arXiv:1710.10903
+
+\bibitem{wu2019graph}
+Wu Z, Pan S, Chen F, Long G, Zhang C, Yu PS (2019) Graph WaveNet for deep spatial-temporal graph modeling. Proc 28th Int Joint Conf Artif Intell (IJCAI). arXiv:1906.00121
+
+\bibitem{yu2018spatio}
+Yu B, Yin H, Zhu Z (2018) Spatio-temporal graph convolutional networks: a deep learning framework for traffic forecasting. Proc 27th Int Joint Conf Artif Intell (IJCAI). arXiv:1709.04875
+
+\end{thebibliography}
+
+\end{document}

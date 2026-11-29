@@ -59,7 +59,7 @@ SVI and 33.7\% versus SABR, and butterfly violations by 62.5\% versus raw market
 A spatio-temporal extension (TemporalVolGNN) with node-level Gated Recurrent Units forecasts the
 next-day surface from only the current day's graph state, recording 24.27 calendar violations
 per day, below recalibrated SVI (60.53) and SABR (70.66) on the strictly harder day-ahead task.
-A structurally constrained variant (ArbConstrainedAttnGNN), which imposes a lower bound on forward calendar-edge attention, further reduces day-ahead calendar violations to 16.41 (a 72.9\% reduction versus recalibrated SVI), indicating that constraining attention structurally enforces the property more effectively than the soft penalty alone, though not to zero violations. A single forward pass is roughly two to three orders of magnitude faster than per-slice SVI calibration (8.3\,ms versus 6143.5\,ms per test day, measured on pre-built graphs and excluding both graph construction and the inference-time projection). We report two static-task limitations: the trained network produces more calendar violations than the raw market quotes (its calendar reductions are relative to the parametric baselines, and its largest calendar gains appear on the day-ahead task), and SVI's parametric smoothness yields fewer butterfly violations than the soft-penalty network; we do not claim a formal no-arbitrage guarantee.}
+A structurally constrained variant (ArbConstrainedAttnGNN), which imposes a lower bound on forward calendar-edge attention, further reduces day-ahead calendar violations to 16.41 (a 72.9\% reduction versus recalibrated SVI), indicating that constraining attention structurally promotes the property more effectively than the soft penalty alone, though not to zero violations. A single forward pass is roughly two to three orders of magnitude faster than per-slice SVI calibration (8.3\,ms versus 6143.5\,ms per test day, measured on pre-built graphs and excluding both graph construction and the inference-time projection). We report two static-task limitations: the trained network produces more calendar violations than the raw market quotes (its calendar reductions are relative to the parametric baselines, and its largest calendar gains appear on the day-ahead task), and SVI's parametric smoothness yields fewer butterfly violations than the soft-penalty network; we do not claim a formal no-arbitrage guarantee.}
 
 \keywords{Implied volatility surface, Graph neural network, Arbitrage-free modelling, GATv2, Spatio-temporal learning, Options pricing, No-arbitrage constraints}
 
@@ -79,7 +79,7 @@ Building a dependable surface out of raw quotes is harder than it looks. A liqui
 
 Both conditions carry a clear economic meaning. Breeden and Litzenberger \cite{breeden1978prices} established that differentiating the call price twice in the strike returns the risk-neutral density of the underlying at expiry, $q(K,T) \propto \partial^2 C/\partial K^2$. A butterfly violation is then nothing more than a patch of the surface where that density goes negative, an outcome the market is in effect assigning negative probability to, and a butterfly spread placed on that patch locks in a profit for no upfront cost. Written in total variance, the requirement becomes one of convexity, a non-negative second difference in log-moneyness, which is exactly what our butterfly term penalises. The calendar leg, the requirement that total variance be monotone in maturity at a fixed log-moneyness, was made precise by Gatheral and Jacquier \cite{gatheral2014arbitrage}; their SSVI parameterisation builds it in through a monotone $\theta(T)$, and that is the reason we keep SSVI on hand as a calendar-arbitrage-free reference. Fengler \cite{fengler2009arbitrage} arrived at the same guarantees from the non-parametric direction, fitting smoothing splines under monotonicity and convexity constraints; one reading of the present work is that it trades that slice-by-slice constrained smoothing for a single relational model which imposes both conditions together over the entire surface and lets neighbouring maturities exchange information. We deliberately give the butterfly penalty the larger weight ($\lambda_b = 5.0$) because a negative-density region is the more serious failure: a calendar inversion usually costs only a bounded mispricing on one calendar spread.
 
-The scale of the problem is easy to underestimate. Over the 1,823 trading days in our dataset, the raw quotes carry on average about 28 calendar and 208 butterfly violations a day, and the count climbs past 171 calendar and 600 butterfly violations during the COVID-19 shock of March 2020 and the Federal Reserve hiking cycle of 2022 (Figure~\ref{fig:arb_raw}). Whatever pricing system consumes such a surface inherits those errors directly, passing them into hedge ratios, Value-at-Risk numbers, and generated scenarios, which is what makes arbitrage-free construction a production-grade requirement rather than a nicety.
+The scale of the problem is easy to underestimate. Over the 1,823 trading days in our dataset, the raw quotes carry on average about 28 calendar and 208 butterfly violations a day, and the count climbs past 171 calendar and 600 butterfly violations during the COVID-19 shock of March 2020 and the Federal Reserve hiking cycle of 2022 (Figure~\ref{fig:arb_raw}). Whatever pricing system consumes such a surface inherits those errors directly, passing them into hedge ratios, Value-at-Risk numbers, and generated scenarios, which is why arbitrage-free construction matters as a practical requirement for pricing and risk systems.
 
 \subsection{Classical Approaches: SVI and SABR}
 
@@ -339,7 +339,7 @@ the calendar penalty) and a reverse edge (direction $-1$, participates in messag
 Only forward edges incur the calendar penalty, correcting an implementation error in earlier work
 where bidirectional penalisation halved the effective constraint strength. Calendar edges use
 exact strike matching: a directed edge is created only between contracts that share the same
-strike $K$ at adjacent maturities, so calendar consistency is enforced at fixed strike rather than
+strike $K$ at adjacent maturities, so the calendar penalty is applied at fixed strike rather than
 fixed log-moneyness. Strikes present at one maturity but absent at an adjacent one contribute no
 calendar edge and are never interpolated.
 
@@ -498,7 +498,7 @@ calendar edges:
 \end{equation}
 where $\varepsilon = 0.05$ is a fixed lower bound on forward calendar-edge attention. This
 guarantees that every shorter-maturity node always contributes at least $\varepsilon$ to its
-longer-maturity neighbour's representation, structurally encoding monotonicity in the forward pass
+longer-maturity neighbour's representation, structurally promoting monotonicity in the forward pass
 rather than as a penalty. The dynamic attention matrix $A_t$ recorded at each inference step is
 fully interpretable as a per-day propagation kernel.
 
@@ -595,7 +595,7 @@ is therefore that it delivers a surface already close to feasible before project
 it dispenses with projection. Second, because violations are counted at contract level while the
 grid projection acts at node level, an exact projection can coexist with a non-zero violation
 count. That is the mechanism behind the residual 16.41 calendar violations per day discussed in
-Section~\ref{sec:hardconstraint}. % TODO: \ref{sec:hardconstraint} has no matching \label; point it at the ArbConstrainedAttnGNN subsection
+the ArbConstrainedAttnGNN subsection of Section~\ref{sec:method}.
 
 \subsection{Arbitrage Violation Measurement}
 
@@ -657,7 +657,7 @@ Before any model correction, raw AAPL market data exhibits a mean of $28.30 \pm 
 violations and $208.12 \pm 91.51$ butterfly violations per day across all 1,823 trading days
 (Figure~\ref{fig:arb_raw}). Both metrics spike sharply during the COVID-19 shock (March 2020:
 $>$171 calendar and $>$600 butterfly violations/day) and the Federal Reserve rate-hiking cycle
-(2022), confirming that producing arbitrage-consistent surfaces is non-trivial and practically
+(2022), confirming that producing surfaces with few violations is non-trivial and practically
 important. (On the 2022--2023 test set specifically, the corresponding means are 32.46 calendar
 and 245.63 butterfly violations per day, reflecting the elevated volatility of that period;
 test-set baseline comparisons in Table~\ref{tab:results} use these test-set figures.)
@@ -768,7 +768,7 @@ ArbConstrainedAttnGNN    & $0.1049 \pm 0.0299$ & $\mathbf{16.41}$ & $\mathbf{134
 \end{tabular*}
 \end{table}
 
-SVI achieves lower MAE than the GNN on individual low-volatility days where the true smile is
+SVI achieves lower MAE than the GNN on some individual days where the true smile is
 close to the hyperbolic shape that SVI assumes. However, SVI produces 60.69 calendar violations
 per day, concentrated on days where the term structure inverts, a condition the fixed SVI
 parameterisation cannot represent without violating monotonicity. SABR produces even more calendar
@@ -829,7 +829,7 @@ component increases it: dropping calendar edges (50.63), the calendar loss (48.8
 embedding (52.37), or all edges (56.61) each degrades calendar consistency, confirming that every
 component contributes to the primary objective. The choice of GATv2 over GAT is strongly
 supported: the plain-GAT variant is markedly worse on both calendar violations (65.35 vs 43.13)
-and MAE (0.0550 vs 0.0363), a 34\% degradation on each. Moneyness edges are essential for accuracy:
+and MAE (0.0550 vs 0.0363), roughly 52\% higher on each. Moneyness edges are essential for accuracy:
 removing them produces the worst MAE in the table (0.0655). Each loss term reduces its targeted
 violation type, with the butterfly penalty lowering butterfly violations (86.45 with vs 98.05
 without).
@@ -976,7 +976,7 @@ parametric functional forms break down under term-structure inversion.}
 
 Because per-day violation counts and errors are non-normal and serially correlated, we use
 distribution-free and autocorrelation-robust procedures (Table~\ref{tab:stats}). Wilcoxon
-signed-rank tests confirm every static comparison at $p < 10^{-29}$, with matched-pairs
+signed-rank tests confirm the static comparisons at $p < 10^{-29}$ except GNN vs SABR butterfly ($p = 0.029$), with matched-pairs
 rank-biserial effect sizes that are large for calendar violations and MAE. Moving-block bootstrap
 confidence intervals (block length 5 trading days, chosen to preserve weekly autocorrelation)
 exclude zero for all comparisons, including the GNN's advantage over SVI and SABR on calendar
@@ -1098,13 +1098,12 @@ violations/day (72.9\% reduction versus recalibrated SVI), indicating that a str
 features, the GNN reduces calendar violations by 49.8\% versus MLP ($p < 0.001$), confirming that
 the improvement derives from graph structure rather than model capacity.
 
-These results indicate that graph-structured learning is a principled and practically competitive approach to IVS modelling that addresses fundamental limitations of classical parametric methods: the inability to jointly enforce arbitrage constraints across the full surface,
+These results indicate that graph-structured learning is a principled and competitive approach to IVS modelling that addresses several limitations of classical parametric methods: the inability to jointly enforce arbitrage constraints across the full surface,
 the absence of temporal memory, and sensitivity to functional form misspecification during regime
 transitions. We are explicit that the method does not yet provide a formal no-arbitrage guarantee
 and, on the static task, does not dominate the parametric baselines on every individual metric.
 
-This research work can be extended to multi asset generalization, which constructs a multi asset graph.The option contracts from correlated underlyings can be jointly modelled with inter asset edges weighted by equity correlation or common factor exposure. This enables effective propagation of information across correlated smiles during sector-wide events. An adaptive mesh placing nodes at the most liquid contract locations would reduce quantization error while maintaining temporal node identity. % TODO: the next sentence was cut off in the source manuscript ("...intraday updates as an online learning extension that u"); complete it
-One may also work on intraday updates as an online learning extension that u
+This research work can be extended to multi asset generalization, which constructs a multi asset graph.The option contracts from correlated underlyings can be jointly modelled with inter asset edges weighted by equity correlation or common factor exposure. This enables effective propagation of information across correlated smiles during sector-wide events. An adaptive mesh placing nodes at the most liquid contract locations would reduce quantization error while maintaining temporal node identity. One may also work on intraday updates as an online learning extension that updates the model's hidden state after each quote update, rather than once per day.
 
 \begin{comment}
 
